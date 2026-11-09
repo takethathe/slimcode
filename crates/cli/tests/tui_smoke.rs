@@ -1,6 +1,8 @@
 //! Real-terminal smoke verification of the TUI against a mock SSE provider,
 //! driven through tmux (ticket 04 acceptance; spec §Verification, tmux
-//! rendering verification). Auto-skips when `tmux` is absent.
+//! rendering verification). Auto-skips when `tmux` is absent. Each pane runs
+//! its own clean bash, so a user's `~/.tmux.conf` cannot change how injected
+//! keys are handled.
 //!
 //! The test stands up a local HTTP server speaking the Bailian wire format
 //! (`wire::parse_stream`: `data: {chunk}` SSE events), launches the real
@@ -179,8 +181,23 @@ impl Tmux {
         let _ = Command::new("tmux")
             .args(["kill-session", "-t", &session])
             .output();
+        // Pin a clean interactive shell instead of inheriting default-shell
+        // from the user's ~/.tmux.conf. A login zsh can stall when its history
+        // lock cannot be removed in a sandboxed run, leaving injected keys
+        // echoed but never executed. The explicit shell-command overrides
+        // both default-shell and default-command.
         let out = Command::new("tmux")
-            .args(["new-session", "-d", "-s", &session, "-x", "100", "-y", "34"])
+            .args([
+                "new-session",
+                "-d",
+                "-s",
+                &session,
+                "-x",
+                "100",
+                "-y",
+                "34",
+                "bash --noprofile --norc -i",
+            ])
             .output()
             .expect("tmux new-session runs");
         assert!(

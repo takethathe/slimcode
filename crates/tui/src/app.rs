@@ -27,7 +27,7 @@ use unicode_width::UnicodeWidthChar;
 use crate::footer::{ContextUsage, FooterUsage};
 use crate::handler::{CompletionItem, CompletionProvider, Prompt};
 use crate::markdown::render_markdown;
-use crate::render::{RenderItem, SessionRow};
+use crate::render::{RenderItem, SessionRow, TodoRow, TodoState};
 use crate::text::{display_width, wrap_to_width};
 use crate::theme::{BgToken, Token, bg, fg};
 use crate::toolcall::{CallPart, tool_call_title};
@@ -43,6 +43,10 @@ const MAX_INPUT_RATIO: u16 = 30;
 
 /// Maximum number of rows the `/` completion popup shows before scrolling.
 const COMPLETION_VISIBLE: usize = 5;
+
+/// Maximum checklist rows the expanded Todo panel shows. The CLI already
+/// clips to this window, so the library only guards against overshoot.
+const TODO_VISIBLE: usize = 5;
 
 /// Number of lines a PageUp / PageDown key scrolls the transcript by. The
 /// picker reuses it as its page size.
@@ -73,7 +77,8 @@ const SCROLLBAR_FADE_TICKS: u8 = 12;
 
 /// The startup header's single compact hint line (`·`-separated); full help
 /// stays under `/help`.
-const HEADER_HINTS: &str = "/help for commands · /skills to run · ↑ history · Ctrl+O expand";
+const HEADER_HINTS: &str =
+    "/help for commands · /skills to run · ↑ history · Ctrl+O expand · Ctrl+T todos";
 
 /// The session picker's header title (left column).
 const PICKER_TITLE: &str = "Sessions (this project)";
@@ -295,6 +300,15 @@ pub struct App {
     version: String,
     /// Global tool-output expansion flag: Ctrl+O expands every tool block.
     tool_output_expanded: bool,
+    /// The Todo panel's already-clipped rows (at most five), plus the whole
+    /// list's counts for the folded progress line. An empty `todo_total`
+    /// hides the panel entirely.
+    todo: Vec<TodoRow>,
+    todo_total: usize,
+    todo_done: usize,
+    /// Local view state: `Ctrl+T` toggles it. Never persisted, reset on a
+    /// Session change.
+    todo_expanded: bool,
     /// Fade counter for the auto-mode transcript scrollbar; decremented by
     /// [`App::tick`].
     scrollbar_ticks: u8,
@@ -339,6 +353,10 @@ impl App {
             view_height: 0,
             version: version.into(),
             tool_output_expanded: false,
+            todo: Vec::new(),
+            todo_total: 0,
+            todo_done: 0,
+            todo_expanded: false,
             scrollbar_ticks: 0,
             spinner_frame: 0,
         };
@@ -368,12 +386,19 @@ impl App {
     /// Key handling while a turn runs on the worker thread (ticket 07 R3):
     /// bare Esc cancels the running turn ([`Effect::CancelRunning`]);
     /// Ctrl+C / Ctrl+D set a quit-after-turn flag (the current turn keeps
-    /// streaming to completion); every other key is ignored. Called by the
-    /// shell's running loop instead of [`App::handle_key`].
+    /// streaming to completion); Ctrl+T folds or unfolds the Todo panel — the
+    /// panel matters most while work is happening, so it stays reachable;
+    /// every other key is ignored. Called by the shell's running loop instead
+    /// of [`App::handle_key`].
     pub fn handle_key_running(&mut self, key: KeyEvent) -> Option<Effect> {
         if key.modifiers.contains(KeyModifiers::CONTROL) {
             match key.code {
                 KeyCode::Char('c') | KeyCode::Char('d') => return Some(Effect::QuitAfterTurn),
+                // Same local view gesture as in `handle_key`: no Effect.
+                KeyCode::Char('t') => {
+                    self.todo_expanded = !self.todo_expanded;
+                    return None;
+                }
                 _ => {}
             }
         }
@@ -402,6 +427,12 @@ impl App {
                 KeyCode::Char('c') | KeyCode::Char('d') => return Some(Effect::Quit),
                 KeyCode::Char('o') => {
                     self.tool_output_expanded = !self.tool_output_expanded;
+                    return None;
+                }
+                // Pure view gesture (same shape as Ctrl+O): the Todo panel's
+                // fold is local UI state, so no Effect reaches the CLI.
+                KeyCode::Char('t') => {
+                    self.todo_expanded = !self.todo_expanded;
                     return None;
                 }
                 _ => {}
@@ -811,14 +842,34 @@ impl App {
         let input_height = input_box_height(area.height, input_rows.len());
         let running = self.status.running;
 
-        // Ticket-02 dock: transcript | popup | editor | footer. The popup
-        // (0 rows when closed) sits directly above the editor so the editor
-        // and footer stay anchored and the input box never shifts when the
-        // popup opens/closes (the popup eats into the transcript instead). The
-        // runner status is embedded in the editor's top border while running.
-        let [transcript_area, popup_area, input_area, footer_area] = Layout::vertical([
+        // Dock: transcript | popup | todo | editor | footer. Both the popup
+        // and the Todo panel (0 rows when empty) eat into the transcript, so
+        // the input box and footer stay anchored at the bottom and never
+        // shift. The completion popup sits *above* the Todo panel. The runner
+        // status is embedded in the editor's top border while running.
+        let desired_todo_height = if self.todo_total == 0 {
+            0
+        } else if !self.todo_expanded {
+            1
+        } else {
+            1u16.saturating_add(self.todo.len().min(TODO_VISIBLE) as u16)
+        };
+        // Never squeeze the transcript down to nothing on a small terminal.
+        let available = area
+            .height
+            .saturating_sub(input_height + FOOTER_HEIGHT + popup_height + 1);
+        let todo_height = desired_todo_height.min(available);
+
+        let [
+            transcript_area,
+            popup_area,
+            todo_area,
+            input_area,
+            footer_area,
+        ] = Layout::vertical([
             Constraint::Min(0),
             Constraint::Length(popup_height),
+            Constraint::Length(todo_height),
             Constraint::Length(input_height),
             Constraint::Length(FOOTER_HEIGHT),
         ])
@@ -852,6 +903,17 @@ impl App {
             && popup_height > 0
         {
             self.render_completion(frame, popup_area, comp);
+        }
+
+        if todo_height > 0 {
+            render_todo(
+                frame,
+                todo_area,
+                &self.todo,
+                self.todo_total,
+                self.todo_done,
+                self.todo_expanded,
+            );
         }
 
         // Status indicator: the runner status is embedded in the input box's
@@ -1157,6 +1219,15 @@ impl App {
                 });
                 return;
             }
+            // Todo data never enters the transcript, so it returns early:
+            // running the parked-view bookkeeping would reset a reader's
+            // scroll position on every Todo refresh.
+            RenderItem::TodoList { rows, total, done } => {
+                self.todo = rows;
+                self.todo_total = total;
+                self.todo_done = done;
+                return;
+            }
             // A new or loaded session drops the old transcript — and the view
             // state with it. The startup header returns, the footer's usage
             // restarts at zero (usage belongs to the live session, ADR-0018
@@ -1172,6 +1243,13 @@ impl App {
                 self.status.context = None;
                 self.status.session_id = id;
                 self.picker = None;
+                // The Todo panel and its fold belong to the Session that just
+                // left: clear both locally, even if the fresh list lands a
+                // moment later.
+                self.todo.clear();
+                self.todo_total = 0;
+                self.todo_done = 0;
+                self.todo_expanded = false;
                 self.reset_view();
                 return;
             }
@@ -1392,6 +1470,46 @@ fn input_with_text(text: &str) -> TextArea<'static> {
 /// the running state (ADR-0006 D4); the ` input ` title is gone.
 fn decorate_input(textarea: &mut TextArea<'static>) {
     textarea.set_placeholder_text("prompt… Enter submits, Shift+Enter newline, ↑ history");
+}
+
+/// Render the Todo panel docked above the input box: a bordered-title line
+/// with `todo (done/total)` progress, plus the clipped checklist rows when
+/// expanded. The three literal markers are drawn here, never through the
+/// Markdown renderer (`- [*]` is not GFM), and the check box is read-only.
+fn render_todo(
+    frame: &mut Frame,
+    area: Rect,
+    rows: &[TodoRow],
+    total: usize,
+    done: usize,
+    expanded: bool,
+) {
+    let width = area.width as usize;
+    if width == 0 || area.height == 0 {
+        return;
+    }
+    let label = format!("── todo ({done}/{total}) ");
+    let fill = "─".repeat(width.saturating_sub(display_width(&label)));
+    let mut lines: Vec<Line> = vec![Line::from(vec![Span::styled(
+        format!("{label}{fill}"),
+        fg(Token::Border),
+    )])];
+    if expanded {
+        for row in rows.iter().take(TODO_VISIBLE) {
+            let (mark, style) = match row.state {
+                TodoState::Pending => ("- [ ]", fg(Token::Text)),
+                TodoState::InProgress => ("- [*]", fg(Token::Accent)),
+                TodoState::Completed => ("- [x]", fg(Token::Muted)),
+            };
+            let text = format!(" {mark} {}. {}", row.id, row.title);
+            let pad = width.saturating_sub(display_width(&text));
+            lines.push(Line::from(vec![
+                Span::styled(text, style),
+                Span::raw(" ".repeat(pad)),
+            ]));
+        }
+    }
+    frame.render_widget(Paragraph::new(lines), area);
 }
 
 /// Height of the input box (including its border): the wrapped content height
@@ -4323,6 +4441,11 @@ mod tests {
         assert_eq!(app.handle_key_running(key(KeyCode::Char('a'))), None);
         assert_eq!(app.handle_key_running(key(KeyCode::Enter)), None);
         assert_eq!(app.handle_key_running(ctrl_key('o')), None);
+        // Ctrl+T still folds the Todo panel: the list changes most while a turn
+        // runs, so the gesture must not be swallowed by the running loop.
+        let before = app.todo_expanded;
+        assert_eq!(app.handle_key_running(ctrl_key('t')), None);
+        assert_ne!(app.todo_expanded, before);
         // Ctrl+C / Ctrl+D arm quit-after-turn.
         assert_eq!(
             app.handle_key_running(ctrl_key('c')),
@@ -4364,5 +4487,114 @@ mod tests {
         );
         // A cancel never touches the quit-after-turn flag or running state.
         assert!(!app.status.running);
+    }
+
+    // --- Todo panel -------------------------------------------------------
+
+    fn todo_rows(n: usize) -> Vec<TodoRow> {
+        (1..=n)
+            .map(|i| TodoRow {
+                id: i as u64,
+                title: format!("task{i}"),
+                state: match i % 3 {
+                    0 => TodoState::Completed,
+                    1 => TodoState::Pending,
+                    _ => TodoState::InProgress,
+                },
+            })
+            .collect()
+    }
+
+    fn emit_todos(app: &mut App, rows: Vec<TodoRow>) {
+        let total = rows.len();
+        let done = rows
+            .iter()
+            .filter(|row| row.state == TodoState::Completed)
+            .count();
+        app.apply(RenderItem::TodoList { rows, total, done });
+    }
+
+    #[test]
+    fn todo_panel_hides_when_empty_and_folds_to_one_progress_line() {
+        let mut app = seeded_app();
+        let h: u16 = 20;
+        assert!(!buffer_contains(&render_buffer(&mut app, 60, h), "todo ("));
+
+        emit_todos(&mut app, todo_rows(8));
+        let folded = render_buffer(&mut app, 60, h);
+        assert!(
+            buffer_contains(&folded, "todo (2/8)"),
+            "progress on the fold line"
+        );
+        assert!(!buffer_contains(&folded, "task1"), "folded shows no rows");
+        // The panel is docked directly above the input box, whose top border
+        // stays anchored from the bottom of the frame.
+        let input_top = h - FOOTER_HEIGHT - INPUT_HEIGHT;
+        assert_eq!(row_containing(&folded, "todo (2/8)"), Some(input_top - 1));
+        assert!(line_at(&folded, input_top).trim_matches('─').is_empty());
+    }
+
+    #[test]
+    fn ctrl_t_expands_the_todo_panel_with_three_markers_and_five_rows() {
+        let mut app = seeded_app();
+        emit_todos(&mut app, todo_rows(8));
+        let h: u16 = 20;
+        assert_eq!(app.handle_key(ctrl_key('t')), None, "pure view gesture");
+        let expanded = render_buffer(&mut app, 60, h);
+        for mark in ["- [ ]", "- [*]", "- [x]"] {
+            assert!(buffer_contains(&expanded, mark), "missing {mark}");
+        }
+        assert!(buffer_contains(&expanded, "1. task1"));
+        let checklist_rows = (0..h)
+            .filter(|&y| line_at(&expanded, y).contains("- ["))
+            .count();
+        assert_eq!(checklist_rows, TODO_VISIBLE, "exactly five rows visible");
+        let title_y = row_containing(&expanded, "todo (2/8)").unwrap();
+        let first_y = row_containing(&expanded, "1. task1").unwrap();
+        assert_eq!(first_y, title_y + 1);
+        assert!(first_y < h - FOOTER_HEIGHT - INPUT_HEIGHT);
+
+        // A second press folds again; Ctrl+T never touches the running state.
+        assert_eq!(app.handle_key(ctrl_key('t')), None);
+        assert!(!buffer_contains(&render_buffer(&mut app, 60, h), "task1"));
+        assert!(!app.status.running);
+    }
+
+    #[test]
+    fn completion_popup_stays_above_the_todo_panel() {
+        let mut app = seeded_app();
+        emit_todos(&mut app, todo_rows(3));
+        type_text(&mut app, "/us");
+        let buffer = render_buffer(&mut app, 60, 20);
+        let popup_y = row_containing(&buffer, "→ /usage").unwrap();
+        let todo_y = row_containing(&buffer, "todo (1/3)").unwrap();
+        let input_top = 20 - FOOTER_HEIGHT - INPUT_HEIGHT;
+        assert!(popup_y < todo_y, "popup above todo: {popup_y} vs {todo_y}");
+        assert!(todo_y < input_top);
+    }
+
+    #[test]
+    fn a_session_change_clears_the_todo_panel_and_its_fold_state() {
+        let mut app = seeded_app();
+        emit_todos(&mut app, todo_rows(3));
+        app.handle_key(ctrl_key('t'));
+        assert!(app.todo_expanded);
+        app.apply(RenderItem::SessionChanged { id: "other".into() });
+        assert!(app.todo.is_empty());
+        assert_eq!(app.todo_total, 0);
+        assert!(!app.todo_expanded);
+        assert!(!buffer_contains(&render_buffer(&mut app, 60, 20), "todo ("));
+    }
+
+    #[test]
+    fn a_todo_refresh_never_resets_a_parked_transcript_view() {
+        let mut app = tall_app(20);
+        render_buffer(&mut app, 60, 12);
+        app.scroll_up(1);
+        assert!(!app.follow, "the view is parked");
+        let scroll = app.scroll;
+        emit_todos(&mut app, todo_rows(2));
+        assert!(!app.follow, "a Todo item must not re-follow the transcript");
+        assert_eq!(app.scroll, scroll);
     }
 }

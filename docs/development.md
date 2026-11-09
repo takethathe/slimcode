@@ -14,6 +14,8 @@ cargo build
 cargo test
 ```
 
+全量测试包含 `crates/cli/tests/tui_smoke.rs` 的真实终端冒烟（无 tmux 时自动跳过）。测试给每个 pane 显式指定干净的 bash，不依赖个人 `~/.tmux.conf`；本地 mock SSE 端点需要直连，若环境设了 HTTP 代理，跑测试时先 `env -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY`。
+
 ## 格式化与静态检查
 
 ```bash
@@ -33,11 +35,11 @@ cargo workspace，八个 crate，唯一二进制 `slimcode`：
 | --- | --- | --- | --- |
 | `crates/ai` | `slimcode-ai` | LLM 层：`Message`（wire 消息）/ `Provider` / `ToolSpec` / `Delta` / `FinishReason` / `CancelToken` / `TokenUsage` / wire 模型 | 无 slimcode 依赖 |
 | `crates/core` | `slimcode-core` | agent 运行时：`AgentEvent` / `AgentRunner`（借用式 per-run 值：tools/cfg/`&ProviderConfig`/cancel/事件订阅，`run(provider, system, messages)`，ADR-0015 加可选 hook 字段）/ `AgentMessage`(+`to_llm`) / `convert` / `Tool{spec,run}` / `RunConfig` / `StopReason` | → ai |
-| `crates/app` | `slimcode-app` | 前端无关应用层：`DisplayItem` / `map_event` / `Renderer` / `usage_summary` / `ContextBuilder`→`Context{system,messages}` / compaction（token 估算 + 阈值 + 摘要执行）/ 会话与输入历史持久化 / skills / context_files / 七工具 / `run_turn` | → ai, core, commands |
+| `crates/app` | `slimcode-app` | 前端无关应用层：`DisplayItem` / `map_event` / `Renderer` / `usage_summary` / `ContextBuilder`→`Context{system,messages}` / compaction（token 估算 + 阈值 + 摘要执行）/ 会话与输入历史持久化 / skills / context_files / 八工具 / `run_turn` | → ai, core, commands |
 | `crates/commands` | `slimcode-commands` | `/` 命令注册表 + fuzzy 预测（纯数据 + 纯函数，无 I/O） | 无 |
 | `crates/tui` | `slimcode-tui` | 终端图形库：`RenderItem` / `Effect` / `App`(new/apply/draw/handle_key) / `run(terminal, app, handler)` / `UiHandler` / 组件（theme/markdown/toolcall/footer/text/git） | **无 slimcode 依赖** |
 | `crates/cli` | `slimcode` | 唯一二进制 = 总入口，SDK 之上的薄壳（ADR-0022）：argv / 模式选择（one-shot 文本 vs 交互 TUI）/ 终端生命周期 / 配置解析（启动时冻结）/ `/` 命令语义 / 输入历史 / 会话 picker 列表 / 显示适配（`TextRenderer` / `TuiAdapter`）/ 会话对象管理（创建、切换、dispose `AgentSession`）/ 补全与文案 | → 全部（含 sdk） |
-| `crates/sdk` | `slimcode-sdk` | 可嵌入 SDK：`create_agent_session(AgentSessionOptions)` → `AgentSession`（`prompt` 同步单飞回合 / `compact_now` 回合外强制压缩 / `subscribe`→Unsubscribe / `abort` 跨线程取消且不等会话锁 / `dispose` 拒绝后续 prompt、取消在途回合并清空监听器 / `messages` / `session_id` / `title` / `usage`）+ `SdkEvent`（Display / Message / TurnFinished / Compacted，回合结束事件在会话状态回填后送达，监听器读到的是本回合结果）；选项可 pin home（`with_home`）、按 id 续会（`with_session_id`），默认七工具绑定会话自己的 `CancelToken`（可取消）；持久化单回合 prompt 复用共享 `run_turn_with_hooks`，会话落为现有 JSONL 日志；CLI 两端都消费它（ADR-0021 / ADR-0022） | → app |
+| `crates/sdk` | `slimcode-sdk` | 可嵌入 SDK：`create_agent_session(AgentSessionOptions)` → `AgentSession`（`prompt` 同步单飞回合 / `compact_now` 回合外强制压缩 / `subscribe`→Unsubscribe / `abort` 跨线程取消且不等会话锁 / `dispose` 拒绝后续 prompt、取消在途回合并清空监听器 / `messages` / `session_id` / `title` / `usage`）+ `SdkEvent`（Display / Message / TurnFinished / Compacted，回合结束事件在会话状态回填后送达，监听器读到的是本回合结果）；选项可 pin home（`with_home`）、按 id 续会（`with_session_id`），默认八工具绑定会话自己的 `CancelToken`（可取消）；持久化单回合 prompt 复用共享 `run_turn_with_hooks`，会话落为现有 JSONL 日志；CLI 两端都消费它（ADR-0021 / ADR-0022） | → app |
 | `crates/ffi` | `slimcode-ffi` | FFI 模块（ADR-0023）：把 SDK 暴露为纯 C ABI 的 `cdylib` + `rlib`（不透明句柄；选项走一个 JSON 对象、事件走扁平 JSON 串；失败 = `NULL`/`-1` + thread-local `last_error`，panic 一律转错误码；返回串由 `free_string` 释放；契约载体是手写头文件 `include/slimcode.h`）。全套 13 个符号已落地（会话 / 事件 / 状态 / 生命周期 / 压缩），验收证据是 `crates/ffi/demo/` 的零依赖 Node demo；详见下文「crates/ffi 纯 C ABI」 | → sdk |
 
 重命名（ticket 01）：`crates/agent` → `crates/core`、`crates/common` → `crates/app`。关键依赖反转（ticket 02）：`Provider` trait 与 LLM `Message` 由 `ai` 拥有，`ai` 不再反向依赖运行时。
@@ -126,6 +128,24 @@ tool_call_id，已不含日志专用字段），`core` 拥有会话单元 `Agent
 - `MessageStopReason`（`stop`/`tool_calls`/`error`/`aborted`）是日志专用类型，住在记录信封里
   （ADR-0012 D4），不在消息载荷上；旧日志的 `role:"system"` 记录在 `load` 时跳过（不重写文件、不升版本），
   旧格式的裸消息载荷（无 `kind` tag、日志字段内联）也仍可加载。
+
+### crates/core Todo 模型（`todo`，ADR-0032）
+
+Todo list 不是独立权威状态，而是从 Message history replay 出来的派生结果，整个仓库只有一条
+fold：`slimcode_core::todo` 的 `save` / `restore` / `replay`，经 `slimcode-app::todo` 重导出。
+
+- 模型：`Todo { id, title, status }` + `TodoList { items, next_id }`；`status` 三态，
+  `marker` 为 `- [ ]` / `- [*]` / `- [x]`（`- [*]` 非 GFM，面板自行渲染，不走 Markdown）；
+  `next_id` 跟着快照走，删除的 id 不会被重新发放；
+- `save(messages)` 折叠整段 live history，是压缩的写侧；`restore(snapshot, messages)` 以快照为起点
+  折叠其后的 `todo` 调用；`replay(messages)` = 读 checkpoint + 跳过 `1 + kept_count` + `restore`；
+- `tool_result_text(history, call_id, error)` 生成 `todo` 工具的结果文本：完整清单 + 一行 `next:`
+  （失败时先来一行 `error: …`），`list` 带 query 时多一行 `match: N of M`；重放停在 `call_id`，
+  同一批次的兄弟调用不会把错误或副作用串进来；
+- `window_start(items, size)` 是 5 行窗口的唯一 case table，CLI 用它裁剪 TUI 行，`gui/ui/src/todo.ts`
+  在 TypeScript 侧镜像同一组用例；
+- `CompactSummary` 因此多了一个 `todo_snapshot` 可选字段（`serde(default)`），旧日志缺字段按空清单
+  起步，`to_llm` 仍返回 `None`，快照不进模型上下文。
 
 ### crates/core 运行时循环（`core`）
 
@@ -384,7 +404,7 @@ provider config seam 见 ADR-0016，扩展 seam 见下文「可移植 Engine 与
   同模块的 `resolve_project_home(cwd, user_home)` 供环境信息复用同一套 git 根
   发现：取最近含 `.git` 的祖先，无则回退到 OS 用户主目录（`$HOME`），再无则回退
   到 cwd 自身。
-- `tools`：把七工具 factory 绑定到启动 `cwd`；默认七工具由 SDK 在
+- `tools`：把八工具 factory 绑定到启动 `cwd`；默认八工具由 SDK 在
   `create_agent_session` 时构建并绑定会话自己的 `CancelToken`，所以 `abort()` / `dispose()`
   连 `bash` 子进程一起杀（ADR-0022 D3）。
 - `render`（ADR-0004）：前端无关的显示模型。`DisplayItem` 是渲染单元（turn 标记 /
@@ -576,10 +596,13 @@ CLI 拥有进程与应用生命周期；本 crate 拥有纯 `App` 状态机与�
   纯单测）；`run` 只有原始 I/O + 通道搬移。CLI 侧有 handler 测试（脚本化 provider +
   记录 emit 的闭包：命令语义、skill 解析、重跑、会话落盘、失败收尾、并发拒绝、cancel
   重置）与表驱动适配器测试（覆盖每个 `DisplayItem` 变体，含被丢弃的 `Turn`/`Stop`）；
-  tmux 冒烟在 `crates/cli/tests/tui_smoke.rs`（无 tmux 自动跳过）：对本地 mock SSE 服务器
-  起真终端，capture-pane 断言头部/色块 prompt/markdown 思考/工具块/spinner 动画（已嵌入
-  上边框）/footer 两行/补全弹框/滚动/改尺寸 dock 固定/OSC 0 标题/Ctrl+C 退出/Esc 中途取消
-  （spinner 消失、已流式 partial 文本保留、无错误文本、下一 prompt 正常运行）。
+  tmux 冒烟在 `crates/cli/tests/tui_smoke.rs`（无 tmux 自动跳过）：`Tmux::new()` 给
+  `new-session` 显式传 `bash --noprofile --norc -i`，不继承 `~/.tmux.conf` 的
+  `default-shell` / `default-command`（登录 zsh 拿不到 history lock 时会吞掉注入按键）；
+  对本地 mock SSE 服务器起真终端，capture-pane 断言头部/色块 prompt/markdown 思考/
+  工具块/spinner 动画（已嵌入上边框）/footer 两行/补全弹框/滚动/改尺寸 dock 固定/
+  OSC 0 标题/Ctrl+C 退出/Esc 中途取消（spinner 消失、已流式 partial 文本保留、
+  无错误文本、下一 prompt 正常运行）。
 - **one-shot 与 TUI 不漂移**：两端的 `DisplayItem` 映射、`usage_summary` 措辞与
   `ContextBuilder` 上下文组装仍来自 `app`；回合编排两端共用 SDK 的 `AgentSession::prompt`
   （ADR-0022）；one-shot 从一开始就不经 TUI crate。
@@ -603,7 +626,7 @@ stdout 是否 TTY）：
   `--base-url <url>`、`--api-key <key>`）建 `persist: false` 的 `AgentSession`（冻结配置 + skills
   快照，`with_home` pin 住 home；开头的 `/skill:name` 先被 `normalize_skill_trigger` 改写为
   `/{name}`，因为 one-shot 没有命令解析器），订阅 `Display` 事件流式渲染（`TextRenderer`），
-  跑一轮 `prompt`；上下文组装（skill 广告 / 环境 / context files）与七工具循环都在 SDK 内
+  跑一轮 `prompt`；上下文组装（skill 广告 / 环境 / context files）与八工具循环都在 SDK 内
   （ADR-0022）；**不落盘会话**（ADR-0009 D5：无交互式会话工作流（picker），与 TUI
   「首个 assistant 前失败不建文件」规则一致；`main` 里的启动 `cleanup_empty` 仍执行）；
 - **chmod 提示**：`load_app_config` 之后，若 `ApiKeySource::File` 且（Unix）
@@ -651,7 +674,7 @@ stdout 是否 TTY）：
   `chars/4` 估算器与 200k 窗口）从 `LiveUsageView` 组装 context 段（表驱动单测覆盖每个变体）。
   `DisplayItem` / `Renderer` / `map_event` / `usage_summary` / `run_turn` 仍全在 `app`
   （ADR-0004 未变）。
-- provider + 工具构造（默认七工具绑定会话自己的 `CancelToken`）由 `create_agent_session` 统一完成
+- provider + 工具构造（默认八工具绑定会话自己的 `CancelToken`）由 `create_agent_session` 统一完成
   （ADR-0022 D3），one-shot 与 TUI 都消费 SDK 的 `AgentSession`，两端不各自实现。
 
 交互能力（历史 recall、`/` 命令、skills、`/new`、`/session`、`/exit`）已整体移入
@@ -778,7 +801,7 @@ thread-local 错误、线程语义与 ABI 版本（当前 1；只有不兼容的
   `next_event` 故意阻塞调用线程——C 侧永不回调进宿主语言，所以宿主自己决定 pump 放在哪个线程；
 - 句柄：一个句柄一个会话（`create` 的选项里只有 `session_id` 续会，没有多会话管理）；`dispose`
   唤醒阻塞的 `next_event`（`NULL`）、丢弃未取事件、使指针失效，之后该指针不得再用、二次 `dispose`
-  是 no-op；`abort(NULL)` / `dispose(NULL)` 是静默 no-op。默认七工具绑定会话自己的取消令牌，
+  是 no-op；`abort(NULL)` / `dispose(NULL)` 是静默 no-op。默认八工具绑定会话自己的取消令牌，
   所以 `abort` / `dispose` 也会杀掉在途 `bash` 子进程；
 - 队列无界：事件不丢不合并（当前 wire 类型不可能编码失败；万一失败，监听器把它记进回合线程的
   `last_error`，而不是静默丢弃），宿主必须在回合进行时及时取走；ABI v1 不提供跨句柄多路复用，

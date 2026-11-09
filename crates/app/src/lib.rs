@@ -18,7 +18,7 @@
 //!   `CompactSummary`.
 //! - [`context_files`]: `AGENTS.md` discovery (global home file + project
 //!   cwd/git-root files) and its `## Project context` system-prompt rendering.
-//! - [`tools`]: the seven-tool set bound to a working directory.
+//! - [`tools`]: the eight-tool set bound to a working directory.
 //! - [`render`]: the frontend-agnostic renderer seam — `DisplayItem`,
 //!   `map_event`, and the `Renderer` trait (ADR-0004).
 //! - [`runner`]: the shared turn loop that streams every `AgentEvent` to a
@@ -37,6 +37,7 @@ pub mod render;
 pub mod runner;
 pub mod session;
 pub mod skills;
+pub mod todo;
 pub mod tools;
 
 // The core/ai types the SDK (and other app consumers) name in their public

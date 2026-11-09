@@ -5,9 +5,11 @@
 // The panel owns no Card truth: everything it paints comes from the reducer
 // state (`cards.ts`), which comes from the host's event channel.
 
+import type { Todo } from "../types";
 import type { CardState } from "../cards";
 import { cardKindLabel } from "../cards";
 import { CardRenderer } from "../cardRegistry";
+import { TodoPanel } from "./TodoPanel";
 
 export function CardView({
   cards,
@@ -17,6 +19,9 @@ export function CardView({
   onToggle,
   onGenerate,
   onPreview,
+  todos,
+  todoCollapsed,
+  onToggleTodo,
 }: {
   cards: CardState[];
   generating: boolean;
@@ -26,6 +31,10 @@ export function CardView({
   onGenerate: () => void;
   /** Debug-only: replay a synthetic op stream in the panel (dev builds). */
   onPreview?: () => void;
+  /** Todo rows from the Session snapshot, independent of the Card channel. */
+  todos: Todo[];
+  todoCollapsed: boolean;
+  onToggleTodo: () => void;
 }) {
   if (collapsed) {
     return (
@@ -96,6 +105,10 @@ export function CardView({
           {notice}
         </p>
       ) : null}
+      {/* Above the scrolling Card list, below the column header. A resident
+          panel: it does not scroll with the Cards and is fully hidden for an
+          empty list (ADR-0032). */}
+      <TodoPanel todos={todos} collapsed={todoCollapsed} onToggle={onToggleTodo} />
       <div className="flex-1 space-y-3 overflow-y-auto px-3 py-3">
         {cards.length === 0 ? (
           <div className="flex h-full items-center justify-center">

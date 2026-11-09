@@ -5,3 +5,5 @@ target/
 # devshot runtime screenshots (debug-only GUI capture harness output)
 .scratch/*/devshots/
 .qoder
+# WorkBuddy workspace data (local memory, not project source)
+.workbuddy/

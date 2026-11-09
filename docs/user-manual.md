@@ -562,10 +562,19 @@ assistant 回复、每个工具结果）各占一行、随 turn 进行实时追�
 
 ### 工具集
 
-agent 在启动目录内可用七种工具：`read`、`write`、`edit`、`bash`、`grep`、
-`find`、`ls`。一次响应内的多个工具调用默认**并行**执行（各自独立线程，事件按完成
+agent 在启动目录内可用八种工具：`read`、`write`、`edit`、`bash`、`grep`、
+`find`、`ls`、`todo`。一次响应内的多个工具调用默认**并行**执行（各自独立线程，事件按完成
 顺序显示、结果按模型返回顺序写入会话历史）；模型也可对相互依赖的任务返回单个调用、
 多轮串行完成。工具失败会以 `Error: …` 反馈给模型供其自行纠正。
+
+`todo` 维护当前会话的一份 Todo 清单，用 `action` 区分 `add`（新增，需 `title`）、
+`delete` / `update`（按 `id`）、`list`（可带 `query` 搜索）。每次调用都返回当前完整清单
+与一行 `next:` 提示（`list` 带 `query` 时另有一行 `match: N of M`，但不裁剪清单）；条目
+状态为 `pending` / `in_progress` / `completed`。清单由会话消息
+历史推导，随会话恢复与上下文压缩存活。TUI 中它显示为输入框上方的面板（空清单隐藏，
+`Ctrl+T` 折叠 / 展开，回合运行中也可用），GUI 中显示为右侧 Cards 上方的独立面板（点击折叠）。
+勾选框只读，
+不能手动编辑清单；详见 [ADR-0032](./adr/0032-session-todo-list-over-message-history-replay.md)。
 
 `read` 除 `path` 外还接受可选参数 `offset`（1 起始的起始行）与 `limit`（最多返回
 行数）：`offset` 不带 `limit` 读到文件末尾，`limit` 不带 `offset` 从第 1 行起读；

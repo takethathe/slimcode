@@ -789,9 +789,24 @@ impl<'a> AgentRunner<'a> {
         res: Result<String, String>,
     ) -> Result<AgentMessage, String> {
         let ok = res.is_ok();
-        let content = match &res {
-            Ok(body) => body.clone(),
-            Err(err) => format!("Error: {err}"),
+        // The `todo` tool keeps no in-memory state: its result text is the
+        // Todo list replayed from the history the runner is about to store,
+        // stopping at this very call, so the model and both panels always read
+        // one derived state and a sibling call in the same batch cannot leak
+        // its error or its effects into this result (ADR-0032). A validation
+        // error becomes an `error:` line instead of the runner's generic
+        // `Error: …` prefix, with the unchanged list.
+        let content = if tc.name == crate::todo::TOOL_NAME {
+            crate::todo::tool_result_text(
+                &state.messages,
+                Some(tc.id.as_str()),
+                res.as_ref().err().map(String::as_str),
+            )
+        } else {
+            match &res {
+                Ok(body) => body.clone(),
+                Err(err) => format!("Error: {err}"),
+            }
         };
         let mut msg = AgentMessage::tool_result(&tc.id, content);
         // after_tool phase (ADR-0031): the result message, offered to the

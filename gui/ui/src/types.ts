@@ -82,6 +82,17 @@ export type SessionInfo = {
   messages: number;
 };
 
+/** One entry of the Session's Todo list (GLOSSARY: Todo / Todo list). The
+ *  host derives it from Message history; the GUI is read-only. */
+export type TodoStatus = "pending" | "in_progress" | "completed";
+
+export type Todo = {
+  /** Monotonic id assigned by the `todo` tool, never reused. */
+  id: number;
+  title: string;
+  status: TodoStatus;
+};
+
 export type SessionSnapshot = {
   id: string;
   title: string | null;
@@ -90,6 +101,8 @@ export type SessionSnapshot = {
   messages: AgentMessage[];
   usage: TokenUsage;
   warning: string | null;
+  /** Derived by the host from Message history; empty for a fresh session. */
+  todos: Todo[];
 };
 
 export type GuiSettings = {

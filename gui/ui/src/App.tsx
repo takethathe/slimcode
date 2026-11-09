@@ -14,6 +14,7 @@ import type {
   GuiSettings,
   GuiWireEvent,
   SessionInfo,
+  Todo,
   TokenUsage,
 } from "./types";
 import { Sidebar } from "./components/Sidebar";
@@ -67,6 +68,11 @@ export default function App() {
   const [cardsCollapsed, setCardsCollapsed] = useState(false);
   const [cardNotice, setCardNotice] = useState<string | null>(null);
   const [cardPending, setCardPending] = useState(false);
+  // The Todo panel is a read-only view of the Session snapshot, not a Card.
+  // Its list is refreshed by `refreshSnapshot` after every message /
+  // turn_finished / compacted batch; the fold is local UI state.
+  const [todos, setTodos] = useState<Todo[]>([]);
+  const [todoCollapsed, setTodoCollapsed] = useState(false);
 
   // The pending-turn event queue: events stream in via the Channel callback
   // (outside React), are reduced through a ref, and flushed into state on a
@@ -104,6 +110,9 @@ export default function App() {
       // local delta may have landed on top of it meanwhile.
       if (at === usageEpoch.current) setUsage(snapshot.usage);
       setWarning(snapshot.warning);
+      // Todo data rides the same snapshot: no new Channel event, command or
+      // wire variant. This also refreshes new / resume / delete session.
+      setTodos(snapshot.todos);
       return snapshot;
     } catch (e) {
       setError(errorMessage(e));
@@ -178,6 +187,10 @@ export default function App() {
     setCards(emptyCardsState());
     setCardNotice(null);
     setCardPending(false);
+    // A session swap must never show the previous session's Todo list, even
+    // if the fresh snapshot lands a beat later.
+    setTodos([]);
+    setTodoCollapsed(false);
   }, []);
 
   // Manual generation is the retry / refresh path (D1). Single-flight is the
@@ -496,6 +509,9 @@ export default function App() {
             onToggle={() => setCardsCollapsed((value) => !value)}
             onGenerate={() => void generateCards()}
             onPreview={previewCards}
+            todos={todos}
+            todoCollapsed={todoCollapsed}
+            onToggleTodo={() => setTodoCollapsed((value) => !value)}
           />
         </div>
         <InputBox

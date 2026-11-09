@@ -148,7 +148,7 @@ _Avoid_: middleware, interceptor, plugin
 **Preset**:
 The Engine configured with one bundle of defaults for an agent kind. A **code preset** is the
 Engine with the coding-agent bundle (context files, skills, JSONL persistence, turn-end compaction,
-the seven tools) and is behavior-identical to today's slimcode; a **bot preset** swaps in the
+the eight tools) and is behavior-identical to today's slimcode; a **bot preset** swaps in the
 bot bundle (memory and runtime-context injection, governance, rollback, consolidation, channel
 broadcast, trace). The two kinds are one Engine differing only in which defaults are wired into its
 seams.
@@ -240,7 +240,14 @@ Replacing an older span of a Session's message history with one CompactSummary s
 _Avoid_: summarization (the LLM step inside compaction), truncation, pruning
 
 **CompactSummary**:
-The session-only `AgentMessage` variant a compaction writes: the structured summary text, the estimated tokens before compaction, and the summary it supersedes (if any). It is persisted in the session log and restored on load, but never sent to the provider directly. Loading a session keeps the newest CompactSummary, its Kept tail, and everything appended after it — dropping the older span the summary replaced — so a resumed session matches the live one; `ContextBuilder` then injects its text as a `user` message at that position.
+The session-only `AgentMessage` variant a compaction writes: the structured summary text, the
+estimated tokens before compaction, the summary it supersedes (if any), the `kept_count` of
+messages to walk back to the first kept message on a resume, and an optional Todo snapshot. It
+is persisted in the session log and restored on load, but never sent to the provider directly.
+On disk it follows its Kept tail; loading pulls it to the front as
+`[CompactSummary] ++ Kept tail ++ everything appended after it`, so a resumed session matches
+the live one; `ContextBuilder` then injects its text as a `user` message at that position. The
+Todo snapshot is a separate structured field, not part of that text.
 _Avoid_: compaction entry (ambiguous with the boundary position), summary message
 
 **Kept tail**:
@@ -250,6 +257,39 @@ _Avoid_: recent window, kept messages (verbose), tail (bare — collides with a 
 **Message history**:
 The conversation messages of a Session (`session.messages`), restorable through the Session picker. The system prompt is not part of it: it is assembled per request and never stored.
 _Avoid_: history (bare — collides with input history)
+
+**Todo list**:
+The ordered Todos of one Session, authored and revised by the agent one Todo at a time and
+replayed from Message history rather than held as an independent state. A Session has at most
+one Todo list; it starts empty, survives a resume (including across a Compaction), and begins
+empty again in a new Session. Distinct from the `task-board` Card of the Card view, which is a
+derived view that is regenerated, never belongs to Message history and never survives a restart.
+_Avoid_: checklist, task list, Card, 待办清单
+
+**Todo**:
+One entry of a Todo list: a stable id, a title and a state of pending, in_progress or completed.
+A reader sees the id and title alongside a check box; the check box reflects the state and is
+not an input control.
+_Avoid_: task, checklist item, Card, 待办
+
+**Todo panel**:
+A frontend's display unit for the Todo list, independent of the Card view and of the Card
+generator, and holding no authority over the Todo list. In the TUI it is a fixed panel above the
+Prompt input; in the GUI 前端 it is a standalone panel above the Cards in the Card view column.
+Hidden when the Todo list is empty and collapsible when it is not.
+_Avoid_: Card, widget, sidebar, task-board
+
+**Todo snapshot**:
+The full Todo list as it stood at a Compaction, stored on the CompactSummary as a separate
+optional field together with the next id, so a resumed Session cannot reuse a deleted id.
+`todo::save` folds the live Message history into this value; `todo::restore` starts from it
+and replays only the `todo` calls appended after the checkpoint, skipping the Kept tail by
+`kept_count` — otherwise a kept `add` would be applied twice. `todo::replay` composes both:
+read the checkpoint, skip the Kept tail, restore over the newer messages. Structured state:
+never part of the summary text injected into the Context, never rewritten by the LLM, and never
+sent to the provider. A checkpoint from a log written before Todos existed carries none and
+replays from an empty Todo list.
+_Avoid_: summary, checkpoint todos, 待办快照
 
 **Input history**:
 The previously submitted Prompts in an interactive frontend, persisted across runs; a frontend concern, not part of a Session.
@@ -429,7 +469,7 @@ _Avoid_: config value, setting
 **SDK**:
 The `slimcode-sdk` crate — a programmatic, session-centric API that embeds slimcode in another
 Rust process (pi's `pi-coding-agent` SDK is the model). It wraps the app layer (`run_turn_with_hooks`,
-`ContextBuilder`, `SessionStore`, skills, context files, config, the seven tools) behind a
+`ContextBuilder`, `SessionStore`, skills, context files, config, the eight tools) behind a
 `create_agent_session` factory and an `AgentSession` object, without the terminal binary. It does
 not interpret `/` commands (a frontend concern) and stays synchronous (no async runtime).
 `AgentSessionOptions` pins the home (`with_home`) and resumes an existing conversation by id

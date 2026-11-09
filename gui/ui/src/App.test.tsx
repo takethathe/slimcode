@@ -68,6 +68,7 @@ function snapshot(value: TokenUsage, percent = 0): SessionSnapshot {
     messages: [],
     usage: value,
     warning: null,
+    todos: [],
   };
 }
 

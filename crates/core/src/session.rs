@@ -16,6 +16,8 @@ use serde::{Deserialize, Serialize};
 
 use slimcode_ai::TokenUsage;
 
+use crate::todo::TodoSnapshot;
+
 pub use slimcode_ai::message::{Message, Part, Role, ToolCall};
 
 /// Why a turn closed, recorded in a session-log message record's envelope
@@ -65,6 +67,14 @@ pub enum AgentMessage {
         /// boundary, so an older log reloads unchanged.
         #[serde(default)]
         kept_count: usize,
+        /// The full Todo list at compaction time, including the next id to
+        /// allocate. A separate structured field, never part of `summary`
+        /// (which `ContextBuilder` injects as a user message) or
+        /// `previous_summary` (which the LLM rewrote). Absent on logs written
+        /// before Todos existed: `serde(default)` then replays from an empty
+        /// list, so no migration is needed (ADR-0032).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        todo_snapshot: Option<TodoSnapshot>,
     },
 }
 
@@ -104,11 +114,34 @@ impl AgentMessage {
         previous_summary: Option<String>,
         kept_count: usize,
     ) -> Self {
+        Self::compact_summary_with_todos(summary, tokens_before, previous_summary, kept_count, None)
+    }
+
+    /// A compaction checkpoint carrying the Todo state saved from the history
+    /// it replaced (items plus `next_id`). `None` is the shape of a pre-Todo
+    /// checkpoint.
+    pub fn compact_summary_with_todos(
+        summary: impl Into<String>,
+        tokens_before: usize,
+        previous_summary: Option<String>,
+        kept_count: usize,
+        todo_snapshot: Option<TodoSnapshot>,
+    ) -> Self {
         Self::CompactSummary {
             summary: summary.into(),
             tokens_before,
             previous_summary,
             kept_count,
+            todo_snapshot,
+        }
+    }
+
+    /// The Todo snapshot a checkpoint carries (`None` for older checkpoints).
+    /// Consumers pass it to `todo::restore` together with the newer messages.
+    pub fn todo_snapshot(&self) -> Option<&TodoSnapshot> {
+        match self {
+            Self::Llm(_) => None,
+            Self::CompactSummary { todo_snapshot, .. } => todo_snapshot.as_ref(),
         }
     }
 
@@ -265,6 +298,47 @@ mod tests {
             AgentMessage::CompactSummary { kept_count, .. } => assert_eq!(kept_count, 0),
             other => panic!("expected a checkpoint, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn a_checkpoint_round_trips_its_todo_snapshot() {
+        let mut list = crate::todo::TodoList::default();
+        let _ = list.apply(crate::todo::TodoAction::Add {
+            title: "write the todo tool".into(),
+            status: crate::todo::TodoStatus::Completed,
+        });
+        let m = AgentMessage::compact_summary_with_todos(
+            "## Goal\nfinish",
+            1024,
+            None,
+            2,
+            Some(list.clone()),
+        );
+        let value: serde_json::Value = serde_json::to_value(&m).unwrap();
+        assert_eq!(
+            value["todo_snapshot"]["items"][0]["title"],
+            "write the todo tool"
+        );
+        assert_eq!(value["todo_snapshot"]["items"][0]["status"], "completed");
+        assert_eq!(value["todo_snapshot"]["next_id"], 2);
+        // The snapshot is structured state, never part of the summary text.
+        assert!(
+            !value["summary"]
+                .as_str()
+                .unwrap()
+                .contains("write the todo tool")
+        );
+        let json = serde_json::to_string(&m).unwrap();
+        let back: AgentMessage = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, m);
+        assert!(m.to_llm().is_none());
+    }
+
+    #[test]
+    fn a_legacy_checkpoint_loads_without_a_todo_snapshot() {
+        let legacy = r#"{"kind":"compact_summary","summary":"old","tokens_before":5}"#;
+        let back: AgentMessage = serde_json::from_str(legacy).unwrap();
+        assert!(back.todo_snapshot().is_none());
     }
 
     #[test]

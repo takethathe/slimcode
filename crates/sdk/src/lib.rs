@@ -134,7 +134,7 @@ pub struct AgentSessionOptions {
     pub home: Option<PathBuf>,
     /// The provider to drive; defaults to a `BailianProvider`.
     pub provider: Option<Box<dyn Provider + Send>>,
-    /// The tools the turn may invoke; defaults to the seven tools bound to
+    /// The tools the turn may invoke; defaults to the eight tools bound to
     /// `cwd`, cancellable through the session's own token (an `abort` kills
     /// a running bash child).
     pub tools: Option<Vec<Tool>>,
@@ -222,7 +222,7 @@ impl AgentSessionOptions {
         self
     }
 
-    /// Inject the tool set (defaults to the seven tools bound to `cwd`).
+    /// Inject the tool set (defaults to the eight tools bound to `cwd`).
     pub fn with_tools(mut self, tools: Vec<Tool>) -> Self {
         self.tools = Some(tools);
         self
@@ -313,7 +313,7 @@ pub struct AgentSession {
 /// `persist: false` errors.
 ///
 /// Provider and tools are injectable (the test / FFI-host seam); the defaults
-/// are a `BailianProvider` and the seven tools bound to `cwd` — cancellable
+/// are a `BailianProvider` and the eight tools bound to `cwd` — cancellable
 /// through the session's own token, so `abort` / `dispose` also terminate a
 /// running bash child. AGENTS.md
 /// context files are discovered from `cwd` (and the slimcode home for the

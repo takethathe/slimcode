@@ -2,9 +2,11 @@
 
 English | [简体中文](README_zh.md)
 
-An AI coding agent CLI written in Rust. Give it a prompt and the agent loops over seven tools —
-`read` / `write` / `edit` / `bash` / `grep` / `find` / `ls` — inside the target directory until the
-task is done. It supports streaming output, token usage accounting and resumable sessions (an
+An AI coding agent CLI written in Rust. Give it a prompt and the agent loops over eight tools —
+`read` / `write` / `edit` / `bash` / `grep` / `find` / `ls` / `todo` — inside the target
+directory until the task is done. The `todo` tool maintains a session-level Todo list that the
+TUI and GUI show as a read-only panel. It supports streaming output, token usage accounting and
+resumable sessions (an
 append-only JSONL session log, ADR-0009). Besides the command line (one-shot / full-screen TUI)
 there is a desktop GUI (Tauri + React); both share the same session log and configuration. The same
 agent core is also embeddable by other frontends as `slimcode-sdk` or through a C ABI (FFI).
@@ -32,7 +34,7 @@ are asserted by a test (`crates/cli/tests/architecture.rs`, see ADR-0011):
 | `crates/ai` | `slimcode-ai` | LLM layer: wire `Message` / `Provider` / `ToolSpec` / `Delta` / `TokenUsage` (no slimcode dependencies) |
 | `crates/core` | `slimcode-core` | agent runtime: `AgentEvent` / runner loop / `AgentMessage` / `Tool{spec,run}` (→ ai) |
 | `crates/commands` | `slimcode-commands` | pure command registry + fuzzy prediction (no dependencies) |
-| `crates/app` | `slimcode-app` | frontend-agnostic application layer: `DisplayItem`/`map_event`/`Renderer`/`run_turn`, context assembly, session and input-history persistence, skills, the seven tools (→ ai, core, commands) |
+| `crates/app` | `slimcode-app` | frontend-agnostic application layer: `DisplayItem`/`map_event`/`Renderer`/`run_turn`, context assembly, session and input-history persistence, skills, the eight tools (→ ai, core, commands) |
 | `crates/tui` | `slimcode-tui` | terminal widget library: `App` reducer + frame loop + `RenderItem`/`UiHandler` seam (no slimcode dependencies) |
 | `crates/cli` | `slimcode` | the only binary = entry point: argv / mode selection (one-shot text vs interactive TUI) / config / service construction / command semantics / session persistence / the two display adapters |
 | `crates/sdk` | `slimcode-sdk` | embeddable SDK: `create_agent_session` → `AgentSession` (prompt / abort / dispose / subscribe / messages / session_id / title / usage) + `SdkEvent` (Display / Message / TurnFinished / Compacted); sessions reuse the existing JSONL log (→ app) |
@@ -196,7 +198,7 @@ space.)
 
 It shares the session store with the CLI/TUI (the same `~/.slimcode/sessions/<project-key>/`:
 sessions created by the CLI/TUI can be resumed in the GUI and vice versa), the remaining three
-configuration layers, and the seven tools / skills / AGENTS.md context. The settings panel (gear
+configuration layers, and the eight tools / skills / AGENTS.md context. The settings panel (gear
 icon, top right) writes `~/.slimcode/gui.toml` (the directory can be overridden with
 `SLIMCODE_HOME`) and overrides `model` / `base_url` / `cache` / optional `api_key` (plaintext,
 `chmod 600` applied on write) with the highest priority. It does **not** touch the shared

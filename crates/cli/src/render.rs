@@ -29,7 +29,46 @@ use slimcode_app::skills::{Skill, parse_skill_block, skill_for_read_args};
 use slimcode_core::agent::StopReason;
 use slimcode_core::session::{AgentMessage, Role};
 use slimcode_tui::footer::{ContextUsage, FooterUsage};
-use slimcode_tui::render::RenderItem;
+use slimcode_tui::render::{RenderItem, TodoRow, TodoState};
+
+/// Derive the Todo panel's clipped rows from Message history. The window
+/// algorithm lives in `slimcode-app`, so the TUI and GUI never invent two
+/// different five-row windows. The counts describe the whole list, not just
+/// the visible slice.
+pub fn todo_rows(messages: &[AgentMessage]) -> (Vec<TodoRow>, usize, usize) {
+    use slimcode_app::todo::{TodoStatus, WINDOW, window_start};
+
+    let list = slimcode_app::todo::replay_todos(messages);
+    let total = list.items.len();
+    let done = list
+        .items
+        .iter()
+        .filter(|todo| todo.status == TodoStatus::Completed)
+        .count();
+    // An empty list needs no special case: `window_start` returns 0 and the
+    // slice below is empty, so the panel gets zero rows and hides itself.
+    let start = window_start(&list.items, WINDOW);
+    let end = (start + WINDOW).min(total);
+    let rows = list.items[start..end]
+        .iter()
+        .map(|todo| TodoRow {
+            id: todo.id,
+            title: todo.title.clone(),
+            state: match todo.status {
+                TodoStatus::Pending => TodoState::Pending,
+                TodoStatus::InProgress => TodoState::InProgress,
+                TodoStatus::Completed => TodoState::Completed,
+            },
+        })
+        .collect();
+    (rows, total, done)
+}
+
+/// The CLI-owned Todo `RenderItem` for one Message history.
+pub fn todo_item(messages: &[AgentMessage]) -> RenderItem {
+    let (rows, total, done) = todo_rows(messages);
+    RenderItem::TodoList { rows, total, done }
+}
 
 /// Convert one display item into the TUI's vocabulary (ADR-0014 D1).
 ///
@@ -349,6 +388,20 @@ impl TuiAdapter {
         )));
     }
 
+    /// Refresh the Todo panel from the adapter's live Message history. The
+    /// panel is CLI-owned state (like the picker rows), so it travels as a
+    /// `RenderItem` rather than a new wire event.
+    pub fn emit_todos(&self, emit: &mut dyn FnMut(RenderItem)) {
+        let messages = self
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .live
+            .messages
+            .clone();
+        emit(todo_item(&messages));
+    }
+
     /// The footer's usage + context item, built from the live view.
     pub fn emit_usage(&self, emit: &mut dyn FnMut(RenderItem)) {
         let item = {
@@ -567,6 +620,7 @@ mod tests {
     use slimcode_app::skills::SkillScope;
     use slimcode_app::testutil::unique_temp_dir;
     use slimcode_core::agent::{AgentEvent, Delta, FinishReason};
+    use slimcode_core::session::{Message, ToolCall};
     use std::sync::{Arc, Mutex};
 
     /// A `Write` into a shared buffer, so a test can read back what the
@@ -1347,5 +1401,74 @@ Body.
                 result: "Error: interrupted".to_string(),
             }]
         );
+    }
+
+    fn todo_call(arguments: &str) -> AgentMessage {
+        let mut message = Message::text(Role::Assistant, "");
+        message.tool_calls.push(ToolCall {
+            id: "call_todo".into(),
+            name: "todo".into(),
+            arguments: arguments.into(),
+        });
+        AgentMessage::Llm(message)
+    }
+
+    #[test]
+    fn todo_rows_derive_from_history_and_clip_to_the_shared_window() {
+        let mut history = vec![todo_call(r#"{"action":"add","title":"first"}"#)];
+        for i in 2..=8 {
+            history.push(todo_call(&format!(
+                r#"{{"action":"add","title":"task{i}"}}"#
+            )));
+        }
+        history.push(todo_call(
+            r#"{"action":"update","id":3,"status":"completed"}"#,
+        ));
+        let (rows, total, done) = todo_rows(&history);
+        assert_eq!(total, 8);
+        assert_eq!(done, 1);
+        assert_eq!(rows.len(), 5, "the five-row window is applied in the CLI");
+        assert_eq!(rows[0].id, 4, "no in_progress: show the last five");
+        assert_eq!(rows[4].id, 8);
+        match todo_item(&history) {
+            RenderItem::TodoList { rows, total, done } => {
+                assert_eq!((rows.len(), total, done), (5, 8, 1));
+            }
+            other => panic!("expected a TodoList, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn todo_rows_prioritise_in_progress_and_keep_whole_list_counts() {
+        let mut history = vec![];
+        for i in 1..=9 {
+            history.push(todo_call(&format!(
+                r#"{{"action":"add","title":"task{i}"}}"#
+            )));
+        }
+        history.push(todo_call(
+            r#"{"action":"update","id":7,"status":"in_progress"}"#,
+        ));
+        history.push(todo_call(
+            r#"{"action":"update","id":2,"status":"completed"}"#,
+        ));
+        let (rows, total, done) = todo_rows(&history);
+        assert_eq!((total, done), (9, 1));
+        assert_eq!(rows.len(), 5);
+        // The anchor would start one row before id 7, but the window clamps
+        // to the tail on a short list: the in_progress row stays visible.
+        let position = rows
+            .iter()
+            .position(|row| row.state == TodoState::InProgress);
+        assert!(position.is_some(), "the in_progress row stays visible");
+        assert_eq!(rows[position.unwrap()].id, 7);
+        assert!(rows.iter().any(|row| row.state == TodoState::Pending));
+    }
+
+    #[test]
+    fn todo_rows_hide_the_panel_for_an_empty_history() {
+        let (rows, total, done) = todo_rows(&[]);
+        assert!(rows.is_empty());
+        assert_eq!((total, done), (0, 0));
     }
 }

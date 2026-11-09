@@ -76,6 +76,24 @@ pub struct ContextInfo {
     pub window: u64,
 }
 
+/// One Todo row as the GUI snapshot carries it. A GUI-owned mirror of the
+/// app-layer Todo (ADR-0024 D3: the wire types are the GUI's, not a shared
+/// import), so a change to the app type cannot silently reshape the wire.
+#[derive(Debug, Clone, Copy, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TodoStatus {
+    Pending,
+    InProgress,
+    Completed,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct TodoItem {
+    pub id: u64,
+    pub title: String,
+    pub status: TodoStatus,
+}
+
 /// The full snapshot the frontend loads when it (re)connects to the current
 /// session: metadata plus the whole history for block rendering.
 #[derive(Debug, Clone, serde::Serialize)]
@@ -90,6 +108,11 @@ pub struct SessionSnapshot {
     pub usage: TokenUsage,
     /// A non-fatal startup warning (e.g. an unreadable `gui.toml`).
     pub warning: Option<String>,
+    /// The Todo list replayed from Message history (empty on a fresh
+    /// session). It rides the existing snapshot, so the message /
+    /// turn_finished / compacted refreshes carry it with no new Channel
+    /// event, command or wire variant (ADR-0032).
+    pub todos: Vec<TodoItem>,
 }
 
 /// One row of the GUI `/` Completion popup: the exact spelling to commit to the
@@ -475,6 +498,21 @@ impl AppController {
         }
         let session = inner.session.as_ref().expect("session ensured");
         let messages = session.messages();
+        // The one app-layer replay function is the only Todo authority:
+        // live, resumed, TUI and GUI all read the same derived list.
+        let todos = slimcode_app::todo::replay_todos(&messages)
+            .items
+            .iter()
+            .map(|todo| TodoItem {
+                id: todo.id,
+                title: todo.title.clone(),
+                status: match todo.status {
+                    slimcode_app::todo::TodoStatus::Pending => TodoStatus::Pending,
+                    slimcode_app::todo::TodoStatus::InProgress => TodoStatus::InProgress,
+                    slimcode_app::todo::TodoStatus::Completed => TodoStatus::Completed,
+                },
+            })
+            .collect();
         Ok(SessionSnapshot {
             id: session.session_id().to_string(),
             title: session.title(),
@@ -483,6 +521,7 @@ impl AppController {
             messages,
             usage: session.usage(),
             warning: inner.warning.clone(),
+            todos,
         })
     }
 

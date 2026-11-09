@@ -49,6 +49,9 @@ function panel(cards: CardState[], overrides: Partial<Parameters<typeof CardView
       notice={null}
       onToggle={() => {}}
       onGenerate={() => {}}
+      todos={[]}
+      todoCollapsed={false}
+      onToggleTodo={() => {}}
       {...overrides}
     />,
   );

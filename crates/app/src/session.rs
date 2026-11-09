@@ -1048,6 +1048,24 @@ mod tests {
         serde_json::to_string(&LogRecord::message(m)).unwrap()
     }
 
+    /// An assistant message carrying one `todo` tool call, as history holds it.
+    fn todo_call(id: &str, arguments: &str) -> AgentMessage {
+        let mut message = Message::text(Role::Assistant, "");
+        message.tool_calls.push(ToolCall {
+            id: id.to_string(),
+            name: "todo".to_string(),
+            arguments: arguments.to_string(),
+        });
+        AgentMessage::Llm(message)
+    }
+
+    /// The tool-result message a completed call leaves in history.
+    fn tool_result(call_id: &str, text: &str) -> AgentMessage {
+        let mut message = Message::text(Role::Tool, text);
+        message.tool_call_id = Some(call_id.to_string());
+        AgentMessage::Llm(message)
+    }
+
     /// A title record line.
     fn title_line(title: &str) -> String {
         serde_json::to_string(&LogRecord::Title { title }).unwrap()
@@ -1409,6 +1427,79 @@ mod tests {
         );
         assert_eq!(outcome.session.messages[0], checkpoint);
         assert_eq!(outcome.session.messages[1].text_content(), "after");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Ticket 02's end-to-end claim: after a real compaction is written to disk
+    /// and read back through `SessionStore::load`, the Todo list derived from
+    /// the loaded history equals the one derived from the live history — the
+    /// snapshot stands in for the Kept tail, so a kept `add` is never applied
+    /// twice and a deleted id is never reissued.
+    #[test]
+    fn a_reloaded_log_replays_the_same_todo_list_as_the_live_one() {
+        let dir = temp_dir();
+        let store = store(&dir);
+        let path = store.session_path("slimcode-1").unwrap();
+
+        // The live history at compaction time: three Todos, one completed and
+        // one deleted, so `next_id` (4) is beyond the surviving ids.
+        let kept = todo_call("call_3", r#"{"action":"add","title":"three"}"#);
+        let live = vec![
+            AgentMessage::text(Role::User, "plan"),
+            todo_call("call_1", r#"{"action":"add","title":"one"}"#),
+            todo_call(
+                "call_2",
+                r#"{"action":"update","id":1,"status":"completed"}"#,
+            ),
+            kept.clone(),
+            todo_call("call_4", r#"{"action":"add","title":"gone"}"#),
+            todo_call("call_5", r#"{"action":"delete","id":3}"#),
+        ];
+        let snapshot = crate::todo::save(&live);
+        assert_eq!(snapshot.next_id, 4, "{snapshot:?}");
+
+        // Disk order: `[Kept tail] [CompactSummary] [new messages]`. The kept
+        // tail is the last `add` and its tool result, so both survive into the
+        // loaded history and `kept_count` has to skip them.
+        let checkpoint = AgentMessage::compact_summary_with_todos(
+            "## Goal\nfinish",
+            10_000,
+            None,
+            2,
+            Some(snapshot.clone()),
+        );
+        write_raw(
+            &path,
+            &[
+                &raw_header("slimcode-1", "2026-08-29T00:00:00Z"),
+                &msg_line(&AgentMessage::text(Role::User, "plan")),
+                &msg_line(&kept),
+                &msg_line(&tool_result("call_3", "- [ ] 2. three")),
+                &msg_line(&checkpoint),
+                &msg_line(&todo_call(
+                    "call_6",
+                    r#"{"action":"add","title":"after resume"}"#,
+                )),
+                &msg_line(&tool_result("call_6", "- [ ] 4. after resume")),
+            ],
+        );
+
+        let loaded = store.load("slimcode-1").unwrap().session.messages;
+        // checkpoint + the two kept rows + the new call and its result.
+        assert_eq!(loaded.len(), 5, "{loaded:?}");
+        let resumed = crate::todo::replay_todos(&loaded);
+        assert_eq!(
+            resumed
+                .items
+                .iter()
+                .map(|todo| (todo.id, todo.title.as_str()))
+                .collect::<Vec<_>>(),
+            vec![(1, "one"), (2, "three"), (4, "after resume")]
+        );
+        assert_eq!(resumed.next_id, 5);
+        // "gone" was deleted before the checkpoint and must stay deleted: the
+        // Kept tail's `add three` was not applied a second time.
+        assert!(!resumed.items.iter().any(|todo| todo.title == "gone"));
         let _ = fs::remove_dir_all(&dir);
     }
 

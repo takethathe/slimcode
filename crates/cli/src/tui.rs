@@ -39,7 +39,9 @@ use slimcode_tui::handler::{
 };
 use slimcode_tui::render::{RenderItem, SessionRow};
 
-use crate::render::{TuiAdapter, history_to_render_items, to_context_usage, to_footer_usage};
+use crate::render::{
+    TuiAdapter, history_to_render_items, to_context_usage, to_footer_usage, todo_item,
+};
 
 /// Enter the TUI: open the session (the SDK owns the store, skills, context
 /// files, provider and tools), take over the terminal, run the frame loop, and
@@ -80,6 +82,8 @@ pub fn run(
     );
     app.set_history(history.load().unwrap_or_default());
     app.apply(RenderItem::Branch(current_branch(cwd)));
+    // A resumed launch session may already hold Todos in its log.
+    app.apply(todo_item(&session.messages()));
 
     // The terminal belongs to the CLI: raw mode, the alternate screen, the
     // mouse subscription and the title are all set up here, and the panic hook
@@ -232,7 +236,7 @@ fn emit_into(slot: &EmitSlot, item: RenderItem) {
 /// An `AgentSession` owns the provider and tools it runs, so a `/new` or a load
 /// needs fresh ones: this is the CLI's host / test seam, while production
 /// passes `None` and every session gets the SDK's `BailianProvider` and the
-/// seven default tools bound to `cwd`.
+/// eight default tools bound to `cwd`.
 type SessionDeps = Arc<dyn Fn() -> (Box<dyn Provider + Send>, Vec<Tool>) + Send + Sync>;
 
 /// The session the handler currently drives and the adapter its events render
@@ -323,8 +327,14 @@ fn route_event(
     let adapter = adapter.lock().unwrap_or_else(|e| e.into_inner());
     match event {
         SdkEvent::Display(item) => adapter.render(&item, &mut emit),
-        SdkEvent::Message { message, usage } => adapter.note_message(&message, usage.as_ref()),
-        SdkEvent::TurnFinished { .. } => {}
+        SdkEvent::Message { message, usage } => {
+            adapter.note_message(&message, usage.as_ref());
+            // A Todo tool call lives in the assistant message that just
+            // entered history, so this is the earliest point the panel can
+            // show the new state.
+            adapter.emit_todos(&mut emit);
+        }
+        SdkEvent::TurnFinished { .. } => adapter.emit_todos(&mut emit),
         SdkEvent::Compacted { before, after } => {
             // The event carries only the token counts: the compacted history
             // itself comes from the session, so the footer's context segment
@@ -333,6 +343,9 @@ fn route_event(
                 adapter.reseed(session.messages(), session.usage());
             }
             adapter.note_compacted(before, after, &mut emit);
+            // The checkpoint now carries the Todo snapshot; refresh the panel
+            // from the compacted history too.
+            adapter.emit_todos(&mut emit);
         }
     }
 }
@@ -622,6 +635,9 @@ impl<'a> TuiSession<'a> {
         let history_items = history_to_render_items(&messages);
         self.replace_session(opened);
         emit(RenderItem::SessionChanged { id: id.clone() });
+        // SessionChanged clears the panel locally; rebuild it from the loaded
+        // history so a resumed Session shows its restored Todo list.
+        emit(todo_item(&messages));
         emit(RenderItem::Usage {
             usage: to_footer_usage(&session.usage()),
             context: Some(to_context_usage(&messages)),

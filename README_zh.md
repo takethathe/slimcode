@@ -3,7 +3,8 @@
 [English](README.md) | 简体中文
 
 一个用 Rust 编写的 AI coding agent CLI。输入一条 prompt，agent 会在目标目录内运行
-`read` / `write` / `edit` / `bash` / `grep` / `find` / `ls` 七种工具循环完成任务，
+`read` / `write` / `edit` / `bash` / `grep` / `find` / `ls` / `todo` 八种工具循环完成任务，
+其中 `todo` 维护会话级 Todo 清单，TUI 与 GUI 以只读面板展示；
 支持流式输出、token 用量统计与可恢复的会话（追加式 JSONL 会话日志，ADR-0009）。
 除命令行（one-shot / 全屏 TUI）外还有一个桌面 GUI（Tauri + React），两者共用同一套会话日志
 与配置；同一套 agent 能力也可作为 `slimcode-sdk` / C ABI（FFI）被其它前端内嵌。
@@ -30,7 +31,7 @@ cargo workspace，八个 crate，唯一二进制 `slimcode`；依赖单向、由
 | `crates/ai` | `slimcode-ai` | LLM 层：wire `Message` / `Provider` / `ToolSpec` / `Delta` / `TokenUsage`（无 slimcode 依赖） |
 | `crates/core` | `slimcode-core` | agent 运行时：`AgentEvent` / runner 循环 / `AgentMessage` / `Tool{spec,run}`（→ ai） |
 | `crates/commands` | `slimcode-commands` | 纯命令注册表 + 模糊预测（无依赖） |
-| `crates/app` | `slimcode-app` | 前端无关应用层：`DisplayItem`/`map_event`/`Renderer`/`run_turn`、上下文组装、会话与输入历史持久化、skills、七工具（→ ai, core, commands） |
+| `crates/app` | `slimcode-app` | 前端无关应用层：`DisplayItem`/`map_event`/`Renderer`/`run_turn`、上下文组装、会话与输入历史持久化、skills、八工具（→ ai, core, commands） |
 | `crates/tui` | `slimcode-tui` | 终端图形库：`App` reducer + 帧循环 + `RenderItem`/`UiHandler` seam（无 slimcode 依赖） |
 | `crates/cli` | `slimcode` | 唯一二进制 = 总入口：argv / 模式选择（one-shot 文本 vs 交互 TUI）/ 配置 / 服务构建 / 命令语义 / 会话落盘 / 两个显示适配器 |
 | `crates/sdk` | `slimcode-sdk` | 可嵌入 SDK：`create_agent_session` → `AgentSession`（prompt / abort / dispose / subscribe / messages / session_id / title / usage）+ `SdkEvent`（Display / Message / TurnFinished / Compacted）；会话复用现有 JSONL 日志（→ app） |
@@ -186,7 +187,7 @@ cd /path/to/repo
 | 左侧栏 | 当前项目的已保存会话（标题 + 时间），点击恢复、可删除 |
 
 与 CLI/TUI 共享会话仓库（同一个 `~/.slimcode/sessions/<project-key>/`：CLI/TUI 建的会话 GUI 能
-恢复，反之亦然）、配置的其余三层，以及七工具 / skills / AGENTS.md 上下文。设置面板（右上角
+恢复，反之亦然）、配置的其余三层，以及八工具 / skills / AGENTS.md 上下文。设置面板（右上角
 齿轮）写的是 `~/.slimcode/gui.toml`（`SLIMCODE_HOME` 可覆盖目录），以最高优先级覆盖 `model` /
 `base_url` / `cache` / 可选 `api_key`（明文，写入后自动 `chmod 600`），**不会**改动共享的
 `config.toml`，因此 GUI 里改配置不影响 CLI/TUI：

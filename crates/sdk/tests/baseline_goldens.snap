@@ -147,7 +147,7 @@ Observable {
         "{\"type\":\"title\",\"title\":\"<x x 48>…\"}",
         "{\"type\":\"message\",\"message\":{\"kind\":\"llm\",\"role\":\"user\",\"parts\":[{\"type\":\"text\",\"text\":\"<x x 800000>\"}]}}",
         "{\"type\":\"message\",\"message\":{\"kind\":\"llm\",\"role\":\"assistant\",\"parts\":[{\"type\":\"text\",\"text\":\"SUMMARY BODY\"}]}}",
-        "{\"type\":\"message\",\"message\":{\"kind\":\"compact_summary\",\"summary\":\"SUMMARY BODY\",\"tokens_before\":200003,\"kept_count\":1}}",
+        "{\"type\":\"message\",\"message\":{\"kind\":\"compact_summary\",\"summary\":\"SUMMARY BODY\",\"tokens_before\":200003,\"kept_count\":1,\"todo_snapshot\":{\"items\":[],\"next_id\":1}}}",
     ],
 }
 

@@ -174,12 +174,18 @@ pub fn compact_messages<P: Provider>(
         .cloned()
         .collect();
     let kept_count = kept.len();
+    // Save the Todo state of the whole pre-compaction history (the span about
+    // to be dropped) into the checkpoint, `next_id` included. A resume then
+    // restores from that snapshot and replays only the messages appended
+    // after compaction, skipping the Kept tail by `kept_count` (ADR-0032).
+    let todo_snapshot = Some(crate::todo::save(messages));
     let mut compacted = Vec::with_capacity(kept_count + 1);
-    compacted.push(AgentMessage::compact_summary_with_kept(
+    compacted.push(AgentMessage::compact_summary_with_todos(
         summary,
         tokens_before,
         previous_summary,
         kept_count,
+        todo_snapshot,
     ));
     compacted.extend(kept);
     Ok(compacted)
@@ -572,6 +578,31 @@ mod tests {
     }
 
     #[test]
+    fn compaction_folds_the_todo_state_into_the_checkpoint() {
+        let mut history = compactable_history();
+        let mut assistant = Message::text(Role::Assistant, "");
+        assistant.tool_calls.push(ToolCall {
+            id: "call_todo".into(),
+            name: "todo".into(),
+            arguments: r#"{"action":"add","title":"write the todo tool"}"#.into(),
+        });
+        history.insert(0, AgentMessage::Llm(assistant));
+
+        let mut provider = ScriptedProvider::replying("## Goal\nfinish\n");
+        let compacted =
+            compact_messages(&mut provider, &test_config(), &CancelToken::new(), &history).unwrap();
+        let snapshot = compacted[0]
+            .todo_snapshot()
+            .expect("a compaction writes a Todo snapshot");
+        assert_eq!(snapshot.items.len(), 1);
+        assert_eq!(snapshot.items[0].title, "write the todo tool");
+        assert_eq!(snapshot.next_id, 2);
+        // The live compacted history replays to the same state: the snapshot
+        // is the base and the Kept tail is skipped by `kept_count`.
+        assert_eq!(crate::todo::replay_todos(&compacted), *snapshot);
+    }
+
+    #[test]
     fn compact_messages_replaces_the_old_span_and_keeps_the_tail() {
         let history = compactable_history();
         let tokens_before = estimate_total_tokens(&history);
@@ -587,6 +618,7 @@ mod tests {
                 tokens_before: recorded,
                 previous_summary,
                 kept_count,
+                ..
             } => {
                 assert_eq!(summary, "## Goal\nfinish");
                 assert_eq!(*recorded, tokens_before);

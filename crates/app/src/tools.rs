@@ -1,15 +1,49 @@
-//! Build the seven-tool set bound to a working directory.
+//! Build the eight-tool set bound to a working directory.
 //!
-//! read / write / edit / bash / grep / find / ls — the v1 tool list from the
-//! wayfinder destination. Each factory captures the cwd so the model operates
-//! relative to the directory the CLI was launched in.
+//! read / write / edit / bash / grep / find / ls / todo — the v1 tool list
+//! from the wayfinder destination plus the session Todo tool (ADR-0032).
+//! Each factory captures the cwd so the model operates relative to the
+//! directory the CLI was launched in.
 
 use std::path::Path;
 
+use serde_json::json;
+
 use slimcode_core::agent::{CancelToken, Tool};
+use slimcode_core::todo;
 use slimcode_core::tools::files;
 
-/// The six non-bash tools shared by the plain and the cancellable tool set
+/// The `todo` tool only validates its flat arguments: the Todo list has no
+/// in-memory authority, so the tool result text is built from Message history
+/// by the core runner (see `slimcode_core::todo::tool_result_text`).
+fn todo_tool() -> Tool {
+    Tool::new(
+        todo::TOOL_NAME,
+        "Manage the session Todo list: add, delete, update or list items.",
+        json!({
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": ["add", "delete", "update", "list"],
+                    "description": "add (needs title), delete (needs id), update (needs id plus title or status), or list (optional query)"
+                },
+                "id": {"type": "integer", "description": "Todo id for delete / update; add assigns the next id"},
+                "title": {"type": "string", "description": "Text for add, or the new text for update"},
+                "status": {
+                    "type": "string",
+                    "enum": ["pending", "in_progress", "completed"],
+                    "description": "State for add / update; defaults to pending on add"
+                },
+                "query": {"type": "string", "description": "Optional case-insensitive title filter for list; the result still returns the whole list"}
+            },
+            "required": ["action"]
+        }),
+        move |args| todo::parse_action(&args).map(|_| "recorded".to_string()),
+    )
+}
+
+/// The seven non-bash tools shared by the plain and the cancellable tool set
 /// (the bash variant differs: cancellable for the TUI, plain for the CLI).
 fn non_bash_tools(cwd: &Path) -> Vec<Tool> {
     vec![
@@ -19,6 +53,7 @@ fn non_bash_tools(cwd: &Path) -> Vec<Tool> {
         files::grep_tool(cwd),
         files::find_tool(cwd),
         files::ls_tool(cwd),
+        todo_tool(),
     ]
 }
 
@@ -46,15 +81,39 @@ mod tests {
     use std::time::{Duration, Instant};
 
     #[test]
-    fn build_tools_exposes_the_seven_tools() {
+    fn build_tools_exposes_the_eight_tools() {
         let cwd = std::env::temp_dir();
         let tools = build_tools(&cwd);
         let names: Vec<&str> = tools.iter().map(|t| t.spec.name.as_str()).collect();
         assert_eq!(
             names,
-            vec!["read", "write", "edit", "bash", "grep", "find", "ls"]
+            vec![
+                "read", "write", "edit", "bash", "grep", "find", "ls", "todo"
+            ]
         );
         assert!(tools.iter().all(|t| !t.spec.description.is_empty()));
+    }
+
+    #[test]
+    fn todo_tool_validates_its_flat_arguments() {
+        let tools = build_tools(&std::env::temp_dir());
+        let todo = tools.iter().find(|t| t.spec.name == "todo").unwrap();
+        assert_eq!(
+            (todo.run)(serde_json::json!({"action": "add", "title": "ship it"})).unwrap(),
+            "recorded"
+        );
+        assert!(
+            todo.spec
+                .description
+                .starts_with("Manage the session Todo list")
+        );
+        for args in [
+            serde_json::json!({}),
+            serde_json::json!({"action": "add"}),
+            serde_json::json!({"action": "nope"}),
+        ] {
+            assert!((todo.run)(args).is_err());
+        }
     }
 
     #[test]
@@ -93,14 +152,16 @@ mod tests {
     // --- cancellable tool set (ticket 07) ---------------------------------
 
     #[test]
-    fn build_tools_with_cancel_exposes_the_seven_tools() {
+    fn build_tools_with_cancel_exposes_the_eight_tools() {
         let cwd = std::env::temp_dir();
         let cancel = CancelToken::new();
         let tools = build_tools_with_cancel(&cwd, &cancel);
         let names: Vec<&str> = tools.iter().map(|t| t.spec.name.as_str()).collect();
         assert_eq!(
             names,
-            vec!["read", "write", "edit", "bash", "grep", "find", "ls"]
+            vec![
+                "read", "write", "edit", "bash", "grep", "find", "ls", "todo"
+            ]
         );
         // A cancel left unset must not change normal behavior.
         assert!(!cancel.is_cancelled());
