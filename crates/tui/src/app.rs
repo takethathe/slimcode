@@ -27,7 +27,7 @@ use unicode_width::UnicodeWidthChar;
 use crate::footer::{ContextUsage, FooterUsage};
 use crate::handler::{CompletionItem, CompletionProvider, Prompt};
 use crate::markdown::render_markdown;
-use crate::render::{RenderItem, SessionRow, TodoRow, TodoState};
+use crate::render::{RenderItem, SessionRow, TodoRow, TodoTone};
 use crate::text::{display_width, wrap_to_width};
 use crate::theme::{BgToken, Token, bg, fg};
 use crate::toolcall::{CallPart, tool_call_title};
@@ -43,10 +43,6 @@ const MAX_INPUT_RATIO: u16 = 30;
 
 /// Maximum number of rows the `/` completion popup shows before scrolling.
 const COMPLETION_VISIBLE: usize = 5;
-
-/// Maximum checklist rows the expanded Todo panel shows. The CLI already
-/// clips to this window, so the library only guards against overshoot.
-const TODO_VISIBLE: usize = 5;
 
 /// Number of lines a PageUp / PageDown key scrolls the transcript by. The
 /// picker reuses it as its page size.
@@ -852,7 +848,7 @@ impl App {
         } else if !self.todo_expanded {
             1
         } else {
-            1u16.saturating_add(self.todo.len().min(TODO_VISIBLE) as u16)
+            1u16.saturating_add(self.todo.len() as u16)
         };
         // Never squeeze the transcript down to nothing on a small terminal.
         let available = area
@@ -1473,8 +1469,8 @@ fn decorate_input(textarea: &mut TextArea<'static>) {
 }
 
 /// Render the Todo panel docked above the input box: a bordered-title line
-/// with `todo (done/total)` progress, plus the clipped checklist rows when
-/// expanded. The three literal markers are drawn here, never through the
+/// with `todo (done/total)` progress, plus the projection's finished rows when
+/// expanded. The literal marker arrives with the row, never through the
 /// Markdown renderer (`- [*]` is not GFM), and the check box is read-only.
 fn render_todo(
     frame: &mut Frame,
@@ -1495,13 +1491,13 @@ fn render_todo(
         fg(Token::Border),
     )])];
     if expanded {
-        for row in rows.iter().take(TODO_VISIBLE) {
-            let (mark, style) = match row.state {
-                TodoState::Pending => ("- [ ]", fg(Token::Text)),
-                TodoState::InProgress => ("- [*]", fg(Token::Accent)),
-                TodoState::Completed => ("- [x]", fg(Token::Muted)),
+        for row in rows {
+            let style = match row.tone {
+                TodoTone::Normal => fg(Token::Text),
+                TodoTone::Accent => fg(Token::Accent),
+                TodoTone::Muted => fg(Token::Muted),
             };
-            let text = format!(" {mark} {}. {}", row.id, row.title);
+            let text = format!(" {} {}. {}", row.mark, row.id, row.title);
             let pad = width.saturating_sub(display_width(&text));
             lines.push(Line::from(vec![
                 Span::styled(text, style),
@@ -4493,24 +4489,25 @@ mod tests {
 
     fn todo_rows(n: usize) -> Vec<TodoRow> {
         (1..=n)
-            .map(|i| TodoRow {
-                id: i as u64,
-                title: format!("task{i}"),
-                state: match i % 3 {
-                    0 => TodoState::Completed,
-                    1 => TodoState::Pending,
-                    _ => TodoState::InProgress,
-                },
+            .map(|i| {
+                let (mark, tone) = match i % 3 {
+                    0 => ("- [x]", TodoTone::Muted),
+                    1 => ("- [ ]", TodoTone::Normal),
+                    _ => ("- [*]", TodoTone::Accent),
+                };
+                TodoRow {
+                    id: i as u64,
+                    title: format!("task{i}"),
+                    mark: mark.into(),
+                    tone,
+                }
             })
             .collect()
     }
 
-    fn emit_todos(app: &mut App, rows: Vec<TodoRow>) {
-        let total = rows.len();
-        let done = rows
-            .iter()
-            .filter(|row| row.state == TodoState::Completed)
-            .count();
+    // Finished rows from the CLI adapter: `total` / `done` describe the whole
+    // Todo list and can exceed the rows the projection clipped into view.
+    fn emit_todos(app: &mut App, rows: Vec<TodoRow>, total: usize, done: usize) {
         app.apply(RenderItem::TodoList { rows, total, done });
     }
 
@@ -4520,7 +4517,7 @@ mod tests {
         let h: u16 = 20;
         assert!(!buffer_contains(&render_buffer(&mut app, 60, h), "todo ("));
 
-        emit_todos(&mut app, todo_rows(8));
+        emit_todos(&mut app, todo_rows(5), 8, 2);
         let folded = render_buffer(&mut app, 60, h);
         assert!(
             buffer_contains(&folded, "todo (2/8)"),
@@ -4537,7 +4534,7 @@ mod tests {
     #[test]
     fn ctrl_t_expands_the_todo_panel_with_three_markers_and_five_rows() {
         let mut app = seeded_app();
-        emit_todos(&mut app, todo_rows(8));
+        emit_todos(&mut app, todo_rows(5), 8, 2);
         let h: u16 = 20;
         assert_eq!(app.handle_key(ctrl_key('t')), None, "pure view gesture");
         let expanded = render_buffer(&mut app, 60, h);
@@ -4548,7 +4545,7 @@ mod tests {
         let checklist_rows = (0..h)
             .filter(|&y| line_at(&expanded, y).contains("- ["))
             .count();
-        assert_eq!(checklist_rows, TODO_VISIBLE, "exactly five rows visible");
+        assert_eq!(checklist_rows, 5, "exactly five finished rows visible");
         let title_y = row_containing(&expanded, "todo (2/8)").unwrap();
         let first_y = row_containing(&expanded, "1. task1").unwrap();
         assert_eq!(first_y, title_y + 1);
@@ -4563,7 +4560,7 @@ mod tests {
     #[test]
     fn completion_popup_stays_above_the_todo_panel() {
         let mut app = seeded_app();
-        emit_todos(&mut app, todo_rows(3));
+        emit_todos(&mut app, todo_rows(3), 3, 1);
         type_text(&mut app, "/us");
         let buffer = render_buffer(&mut app, 60, 20);
         let popup_y = row_containing(&buffer, "→ /usage").unwrap();
@@ -4576,7 +4573,7 @@ mod tests {
     #[test]
     fn a_session_change_clears_the_todo_panel_and_its_fold_state() {
         let mut app = seeded_app();
-        emit_todos(&mut app, todo_rows(3));
+        emit_todos(&mut app, todo_rows(3), 3, 1);
         app.handle_key(ctrl_key('t'));
         assert!(app.todo_expanded);
         app.apply(RenderItem::SessionChanged { id: "other".into() });
@@ -4587,13 +4584,34 @@ mod tests {
     }
 
     #[test]
+    fn the_todo_panel_paints_the_literal_marker_it_receives() {
+        // The marker comes from the Todo projection, never from a TUI-owned
+        // status table. A marker this crate does not know must survive
+        // verbatim: that is the seam the CLI adapter now feeds.
+        let mut app = seeded_app();
+        app.apply(RenderItem::TodoList {
+            rows: vec![TodoRow {
+                id: 42,
+                title: "from the projection".into(),
+                mark: "- [?]".into(),
+                tone: TodoTone::Normal,
+            }],
+            total: 1,
+            done: 0,
+        });
+        app.handle_key(ctrl_key('t'));
+        let expanded = render_buffer(&mut app, 60, 20);
+        assert!(buffer_contains(&expanded, "- [?] 42. from the projection"));
+    }
+
+    #[test]
     fn a_todo_refresh_never_resets_a_parked_transcript_view() {
         let mut app = tall_app(20);
         render_buffer(&mut app, 60, 12);
         app.scroll_up(1);
         assert!(!app.follow, "the view is parked");
         let scroll = app.scroll;
-        emit_todos(&mut app, todo_rows(2));
+        emit_todos(&mut app, todo_rows(2), 2, 0);
         assert!(!app.follow, "a Todo item must not re-follow the transcript");
         assert_eq!(app.scroll, scroll);
     }

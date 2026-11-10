@@ -1487,7 +1487,7 @@ mod tests {
         let loaded = store.load("slimcode-1").unwrap().session.messages;
         // checkpoint + the two kept rows + the new call and its result.
         assert_eq!(loaded.len(), 5, "{loaded:?}");
-        let resumed = crate::todo::replay_todos(&loaded);
+        let resumed = crate::todo::replay(&loaded);
         assert_eq!(
             resumed
                 .items

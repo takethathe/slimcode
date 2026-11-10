@@ -3,9 +3,11 @@
 //! There is no in-memory authority for Todos. `replay` folds the `todo` tool
 //! calls carried by a Session's Message history into the current Todo list; a
 //! Compaction folds the same state into a Todo snapshot on the CompactSummary,
-//! so live, resumed, TUI and GUI consumers all see one derived list. The tool
-//! itself only validates arguments — the text it returns is generated from
-//! the same replay, which keeps the model's view and the panels' view equal.
+//! so live, resumed, TUI and GUI consumers all see one derived list. `project`
+//! is the single derivation exit for both Todo panels: it clips the list to
+//! the five-row window and carries the literal markers, so no adapter or
+//! frontend recomputes them. The tool itself only validates arguments — its
+//! full-list result text is generated from the same replay, not the projection.
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -15,8 +17,9 @@ use crate::session::AgentMessage;
 /// The name of the one Todo tool. Also the replay predicate.
 pub const TOOL_NAME: &str = "todo";
 
-/// Maximum number of checklist rows a Todo panel shows when expanded.
-pub const WINDOW: usize = 5;
+/// Maximum number of checklist rows a Todo panel shows when expanded. Private
+/// implementation: consumers see only the finished Todo projection.
+const WINDOW: usize = 5;
 
 /// The three states a Todo can hold.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -138,6 +141,29 @@ impl TodoList {
             None => self.items.iter().collect(),
         }
     }
+}
+
+/// One finished row of a Todo projection: the literal checklist marker, the
+/// id and the title, plus the status a frontend may use for styling. The
+/// marker is produced by [`TodoStatus::mark`], so no consumer recomputes it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TodoProjectionRow {
+    pub id: u64,
+    pub title: String,
+    pub mark: String,
+    pub status: TodoStatus,
+}
+
+/// The read-only value a Todo panel paints: the rows already clipped to the
+/// five-row window, plus the whole list's counts for the folded progress line.
+/// It owns neither the fold state nor the full Todo list. Derived on every
+/// call from the current Message history; never cached, persisted or carried
+/// across Sessions (GLOSSARY: Todo projection).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TodoProjection {
+    pub rows: Vec<TodoProjectionRow>,
+    pub total: usize,
+    pub done: usize,
 }
 
 /// One `todo` tool action.
@@ -340,6 +366,33 @@ fn replay_scoped(
     )
 }
 
+/// The one derivation exit for both Todo panels: replay the current Message
+/// history, count the whole list, then clip it to the five-row window. The
+/// model's tool result deliberately uses a separate exit (`tool_result`),
+/// which returns the full list. Nothing here is stored or reused: an emptied
+/// Todo list yields an empty projection, never the previous counts.
+pub fn project(messages: &[AgentMessage]) -> TodoProjection {
+    let list = replay(messages);
+    let total = list.items.len();
+    let done = list
+        .items
+        .iter()
+        .filter(|todo| todo.status == TodoStatus::Completed)
+        .count();
+    let start = window_start(&list.items, WINDOW);
+    let end = start.saturating_add(WINDOW).min(total);
+    let rows = list.items[start..end]
+        .iter()
+        .map(|todo| TodoProjectionRow {
+            id: todo.id,
+            title: todo.title.clone(),
+            mark: todo.status.mark().to_string(),
+            status: todo.status,
+        })
+        .collect();
+    TodoProjection { rows, total, done }
+}
+
 /// The text of one finished `todo` call. See [`tool_result`] for the full
 /// outcome, which also carries the success flag.
 pub fn tool_result_text(
@@ -423,9 +476,9 @@ fn next_hint(list: &TodoList) -> String {
 /// window scrolls just enough to show every `in_progress` row, keeping one
 /// row of context before the first, whenever they fit inside `size`; when
 /// more than `size` are in progress it anchors on the first `size`; with none
-/// in progress it shows the last `size`. The GUI mirrors this function in
-/// TypeScript with the same case table.
-pub fn window_start(items: &[Todo], size: usize) -> usize {
+/// in progress it shows the last `size`. Private implementation behind
+/// `project`: no adapter or frontend computes a window of its own.
+fn window_start(items: &[Todo], size: usize) -> usize {
     let total = items.len();
     if size == 0 || total <= size {
         return 0;
@@ -952,40 +1005,170 @@ mod tests {
     }
 
     #[test]
-    fn the_five_row_window_prioritises_in_progress_todos() {
-        let mut list = TodoList::default();
-        for i in 0..9 {
-            let _ = list.apply(TodoAction::Add {
-                title: format!("task{i}"),
-                status: TodoStatus::Pending,
-            });
+    fn the_projection_is_the_only_derivation_exit_for_the_panels() {
+        fn set_status(id: u64, status: &str) -> String {
+            serde_json::json!({"action": "update", "id": id, "status": status}).to_string()
         }
-        // No in_progress: the last five.
-        assert_eq!(window_start(&list.items, WINDOW), 4);
-        // One in_progress at index 6: anchor on it with one row before.
-        list.items[6].status = TodoStatus::InProgress;
-        assert_eq!(window_start(&list.items, WINDOW), 4);
-        // One at index 1, near the top: keep one row before, never negative.
-        list.items[1].status = TodoStatus::InProgress;
-        assert_eq!(window_start(&list.items, WINDOW), 0);
-        // Two in progress whose span fits the window: both stay visible even
-        // though the first rule alone would have scrolled past the second.
-        list.items[6].status = TodoStatus::Pending;
-        list.items[5].status = TodoStatus::InProgress;
-        assert_eq!(window_start(&list.items, WINDOW), 1);
-        assert_eq!(
-            &list.items[1..6]
+        fn delete(id: u64) -> String {
+            serde_json::json!({"action": "delete", "id": id}).to_string()
+        }
+        fn adds(count: u64) -> Vec<String> {
+            (1..=count).map(|id| add(&format!("task{id}"))).collect()
+        }
+
+        struct Case {
+            name: &'static str,
+            args: Vec<String>,
+            rows: Vec<(u64, &'static str, TodoStatus)>,
+            total: usize,
+            done: usize,
+        }
+        let mut no_progress = adds(9);
+        no_progress.push(set_status(1, "completed"));
+        let mut one_progress = adds(9);
+        one_progress.push(set_status(3, "in_progress"));
+        let mut late_progress = adds(9);
+        late_progress.push(set_status(7, "in_progress"));
+        let mut two_progress = adds(9);
+        two_progress.push(set_status(2, "in_progress"));
+        two_progress.push(set_status(6, "in_progress"));
+        let mut eight_progress = adds(8);
+        for id in 1..=8 {
+            eight_progress.push(set_status(id, "in_progress"));
+        }
+        let mut cleared = adds(3);
+        cleared.push(delete(1));
+        cleared.push(delete(2));
+        cleared.push(delete(3));
+
+        let cases = vec![
+            Case {
+                name: "an empty history hides the panel",
+                args: vec![],
+                rows: vec![],
+                total: 0,
+                done: 0,
+            },
+            Case {
+                name: "a short list keeps every row and all three literal markers",
+                args: vec![
+                    add("task1"),
+                    add("task2"),
+                    add("task3"),
+                    set_status(2, "in_progress"),
+                    set_status(3, "completed"),
+                ],
+                rows: vec![
+                    (1, "- [ ]", TodoStatus::Pending),
+                    (2, "- [*]", TodoStatus::InProgress),
+                    (3, "- [x]", TodoStatus::Completed),
+                ],
+                total: 3,
+                done: 1,
+            },
+            Case {
+                name: "no in_progress shows the last five but counts the whole list",
+                args: no_progress,
+                rows: vec![
+                    (5, "- [ ]", TodoStatus::Pending),
+                    (6, "- [ ]", TodoStatus::Pending),
+                    (7, "- [ ]", TodoStatus::Pending),
+                    (8, "- [ ]", TodoStatus::Pending),
+                    (9, "- [ ]", TodoStatus::Pending),
+                ],
+                total: 9,
+                done: 1,
+            },
+            Case {
+                name: "an anchored in_progress keeps one row of context above it",
+                args: one_progress,
+                rows: vec![
+                    (2, "- [ ]", TodoStatus::Pending),
+                    (3, "- [*]", TodoStatus::InProgress),
+                    (4, "- [ ]", TodoStatus::Pending),
+                    (5, "- [ ]", TodoStatus::Pending),
+                    (6, "- [ ]", TodoStatus::Pending),
+                ],
+                total: 9,
+                done: 0,
+            },
+            Case {
+                name: "a late in_progress clamps to the tail and stays visible",
+                args: late_progress,
+                rows: vec![
+                    (5, "- [ ]", TodoStatus::Pending),
+                    (6, "- [ ]", TodoStatus::Pending),
+                    (7, "- [*]", TodoStatus::InProgress),
+                    (8, "- [ ]", TodoStatus::Pending),
+                    (9, "- [ ]", TodoStatus::Pending),
+                ],
+                total: 9,
+                done: 0,
+            },
+            Case {
+                name: "two in_progress rows stay visible when the span fits",
+                args: two_progress,
+                rows: vec![
+                    (2, "- [*]", TodoStatus::InProgress),
+                    (3, "- [ ]", TodoStatus::Pending),
+                    (4, "- [ ]", TodoStatus::Pending),
+                    (5, "- [ ]", TodoStatus::Pending),
+                    (6, "- [*]", TodoStatus::InProgress),
+                ],
+                total: 9,
+                done: 0,
+            },
+            Case {
+                name: "more than five in_progress shows the first five",
+                args: eight_progress,
+                rows: (1..=5)
+                    .map(|id| (id, "- [*]", TodoStatus::InProgress))
+                    .collect(),
+                total: 8,
+                done: 0,
+            },
+            Case {
+                name: "clearing the list recomputes an empty projection",
+                args: cleared,
+                rows: vec![],
+                total: 0,
+                done: 0,
+            },
+        ];
+
+        for case in cases {
+            let messages: Vec<AgentMessage> =
+                case.args.iter().map(|args| todo_call(args)).collect();
+            let projection = project(&messages);
+            let actual: Vec<(u64, String, TodoStatus)> = projection
+                .rows
                 .iter()
-                .filter(|todo| todo.status == TodoStatus::InProgress)
-                .count(),
-            &2
-        );
-        // More than five in_progress: show the first five.
-        for todo in &mut list.items {
-            todo.status = TodoStatus::InProgress;
+                .map(|row| (row.id, row.mark.clone(), row.status))
+                .collect();
+            let expected: Vec<(u64, String, TodoStatus)> = case
+                .rows
+                .iter()
+                .map(|(id, mark, status)| (*id, (*mark).to_string(), *status))
+                .collect();
+            assert_eq!(actual, expected, "case: {}", case.name);
+            assert_eq!(projection.total, case.total, "case: {}", case.name);
+            assert_eq!(projection.done, case.done, "case: {}", case.name);
+            for row in &projection.rows {
+                assert_eq!(row.title, format!("task{}", row.id), "case: {}", case.name);
+            }
         }
-        assert_eq!(window_start(&list.items, WINDOW), 0);
-        // A short list never scrolls.
-        assert_eq!(window_start(&list.items[..3], WINDOW), 0);
+    }
+
+    #[test]
+    fn the_projection_is_recomputed_and_never_carries_a_previous_call() {
+        let full: Vec<AgentMessage> = vec![
+            todo_call(&add("first")),
+            todo_call(&add("second")),
+            todo_call(r#"{"action":"update","id":2,"status":"completed"}"#),
+        ];
+        assert_eq!(project(&full).total, 2);
+        assert_eq!(project(&full).done, 1);
+        assert!(project(&[]).rows.is_empty());
+        assert_eq!(project(&[]).total, 0);
     }
 }

@@ -76,9 +76,9 @@ pub struct ContextInfo {
     pub window: u64,
 }
 
-/// One Todo row as the GUI snapshot carries it. A GUI-owned mirror of the
-/// app-layer Todo (ADR-0024 D3: the wire types are the GUI's, not a shared
-/// import), so a change to the app type cannot silently reshape the wire.
+/// The GUI-owned wire mirror of the Todo status (ADR-0024 D3: the wire types
+/// are the GUI's, not a shared import), so a change to the app type cannot
+/// silently reshape the wire.
 #[derive(Debug, Clone, Copy, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TodoStatus {
@@ -87,11 +87,24 @@ pub enum TodoStatus {
     Completed,
 }
 
+/// One finished row of the Todo projection as the GUI snapshot carries it.
+/// The literal `mark` comes from the host's one derivation, never from the
+/// webview.
 #[derive(Debug, Clone, serde::Serialize)]
-pub struct TodoItem {
+pub struct TodoProjectionRow {
     pub id: u64,
     pub title: String,
+    pub mark: String,
     pub status: TodoStatus,
+}
+
+/// The clipped rows plus the whole list's counts; the webview paints them
+/// without recomputing a window or a marker.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct TodoProjection {
+    pub rows: Vec<TodoProjectionRow>,
+    pub total: usize,
+    pub done: usize,
 }
 
 /// The full snapshot the frontend loads when it (re)connects to the current
@@ -108,11 +121,11 @@ pub struct SessionSnapshot {
     pub usage: TokenUsage,
     /// A non-fatal startup warning (e.g. an unreadable `gui.toml`).
     pub warning: Option<String>,
-    /// The Todo list replayed from Message history (empty on a fresh
+    /// The Todo projection derived from Message history (empty on a fresh
     /// session). It rides the existing snapshot, so the message /
     /// turn_finished / compacted refreshes carry it with no new Channel
     /// event, command or wire variant (ADR-0032).
-    pub todos: Vec<TodoItem>,
+    pub todos: TodoProjection,
 }
 
 /// One row of the GUI `/` Completion popup: the exact spelling to commit to the
@@ -498,21 +511,28 @@ impl AppController {
         }
         let session = inner.session.as_ref().expect("session ensured");
         let messages = session.messages();
-        // The one app-layer replay function is the only Todo authority:
-        // live, resumed, TUI and GUI all read the same derived list.
-        let todos = slimcode_app::todo::replay_todos(&messages)
-            .items
-            .iter()
-            .map(|todo| TodoItem {
-                id: todo.id,
-                title: todo.title.clone(),
-                status: match todo.status {
-                    slimcode_app::todo::TodoStatus::Pending => TodoStatus::Pending,
-                    slimcode_app::todo::TodoStatus::InProgress => TodoStatus::InProgress,
-                    slimcode_app::todo::TodoStatus::Completed => TodoStatus::Completed,
-                },
-            })
-            .collect();
+        // The one app-layer derivation is the only Todo authority: live,
+        // resumed, TUI and GUI all read the same projection. The host only
+        // mirrors it into GUI-owned wire types (ADR-0024 D3).
+        let projection = slimcode_app::todo::project(&messages);
+        let todos = TodoProjection {
+            rows: projection
+                .rows
+                .into_iter()
+                .map(|row| TodoProjectionRow {
+                    id: row.id,
+                    title: row.title,
+                    mark: row.mark,
+                    status: match row.status {
+                        slimcode_app::todo::TodoStatus::Pending => TodoStatus::Pending,
+                        slimcode_app::todo::TodoStatus::InProgress => TodoStatus::InProgress,
+                        slimcode_app::todo::TodoStatus::Completed => TodoStatus::Completed,
+                    },
+                })
+                .collect(),
+            total: projection.total,
+            done: projection.done,
+        };
         Ok(SessionSnapshot {
             id: session.session_id().to_string(),
             title: session.title(),
@@ -1685,6 +1705,56 @@ mod tests {
                 false
             )
         );
+    }
+
+    /// The host → webview wire really carries the Todo projection, not the
+    /// old full `Todo[]`: a real tool-calling turn writes three `todo` calls
+    /// into Message history and `get_session` derives the finished rows.
+    #[test]
+    fn get_session_carries_the_todo_projection_shape() {
+        let scratch = Scratch::new("todo-projection");
+        let (provider, _) = fake_provider(
+            vec![
+                vec![
+                    tc_start(0, "call_1", "todo"),
+                    tc_args(0, r#"{"action":"add","title":"design"}"#),
+                    tc_start(1, "call_2", "todo"),
+                    tc_args(1, r#"{"action":"add","title":"build"}"#),
+                    tc_start(2, "call_3", "todo"),
+                    tc_args(2, r#"{"action":"update","id":1,"status":"completed"}"#),
+                    done_tools(),
+                ],
+                vec![text_delta("done"), done_stop()],
+            ],
+            usage(10, 5),
+        );
+        let controller = scratch.controller_with_tools(provider, || {
+            slimcode_app::tools::build_tools(std::path::Path::new("."))
+        });
+        let recorder = Recorder::new();
+        controller
+            .prompt("plan the work", recorder.sink())
+            .expect("prompt starts");
+        wait_until(|| {
+            recorder
+                .events()
+                .iter()
+                .any(|e| matches!(e, GuiWireEvent::TurnFinished { .. }))
+        });
+
+        let snapshot = controller.get_session().expect("session");
+        assert_eq!(snapshot.todos.total, 2);
+        assert_eq!(snapshot.todos.done, 1);
+        assert_eq!(snapshot.todos.rows.len(), 2);
+        assert_eq!(snapshot.todos.rows[0].mark, "- [x]");
+        assert_eq!(snapshot.todos.rows[1].mark, "- [ ]");
+
+        let wire = serde_json::to_value(&snapshot).expect("serialize the snapshot");
+        let todos = &wire["todos"];
+        assert!(todos.is_object(), "todos must be an object: {todos}");
+        assert_eq!(todos["rows"][0]["mark"], "- [x]");
+        assert!(todos["rows"][0].get("status").is_some());
+        assert!(todos["rows"][0].get("hiddenBefore").is_none());
     }
 
     #[test]

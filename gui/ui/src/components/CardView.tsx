@@ -7,7 +7,7 @@
 // Todo panel above them is fed separately by the Session snapshot, not by
 // that reducer.
 
-import type { Todo } from "../types";
+import type { TodoProjection } from "../types";
 import type { CardState } from "../cards";
 import { cardKindLabel } from "../cards";
 import { CardRenderer } from "../cardRegistry";
@@ -33,8 +33,8 @@ export function CardView({
   onGenerate: () => void;
   /** Debug-only: replay a synthetic op stream in the panel (dev builds). */
   onPreview?: () => void;
-  /** Todo rows from the Session snapshot, independent of the Card channel. */
-  todos: Todo[];
+  /** The Todo projection from the Session snapshot, outside the Card channel. */
+  todos: TodoProjection;
   todoCollapsed: boolean;
   onToggleTodo: () => void;
 }) {

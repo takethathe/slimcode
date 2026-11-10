@@ -14,7 +14,7 @@ import type {
   GuiSettings,
   GuiWireEvent,
   SessionInfo,
-  Todo,
+  TodoProjection,
   TokenUsage,
 } from "./types";
 import { Sidebar } from "./components/Sidebar";
@@ -32,6 +32,9 @@ import {
   type CardEvent,
   type CardsState,
 } from "./cards";
+
+/** A fresh Session starts with an empty Todo projection. */
+const EMPTY_TODO_PROJECTION: TodoProjection = { rows: [], total: 0, done: 0 };
 
 export default function App() {
   const [blocks, setBlocks] = useState<Block[]>([]);
@@ -69,9 +72,10 @@ export default function App() {
   const [cardNotice, setCardNotice] = useState<string | null>(null);
   const [cardPending, setCardPending] = useState(false);
   // The Todo panel is a read-only view of the Session snapshot, not a Card.
-  // Its list is refreshed by `refreshSnapshot` after every message /
-  // turn_finished / compacted batch; the fold is local UI state.
-  const [todos, setTodos] = useState<Todo[]>([]);
+  // Its projection is refreshed by `refreshSnapshot` after every batch that
+  // carries a message / turn_finished / compacted event; the fold is local UI
+  // state (ADR-0032 D7).
+  const [todos, setTodos] = useState<TodoProjection>(EMPTY_TODO_PROJECTION);
   const [todoCollapsed, setTodoCollapsed] = useState(false);
 
   // The pending-turn event queue: events stream in via the Channel callback
@@ -88,6 +92,10 @@ export default function App() {
   // bumps it, and a snapshot requested before that bump is discarded when it
   // lands — otherwise an older total would overwrite a newer one (spec D5).
   const usageEpoch = useRef(0);
+  // A separate fence for the Todo projection: only the newest snapshot in
+  // flight may write the panel. It is independent of `usageEpoch` (which only
+  // guards the HUD total) and is bumped on a session swap too.
+  const todoRequestSeq = useRef(0);
 
   const refreshSessions = useCallback(async () => {
     try {
@@ -99,6 +107,7 @@ export default function App() {
 
   const refreshSnapshot = useCallback(async () => {
     const at = usageEpoch.current;
+    const seq = ++todoRequestSeq.current;
     try {
       const snapshot = await api.getSession();
       setCurrentId(snapshot.id);
@@ -110,9 +119,10 @@ export default function App() {
       // local delta may have landed on top of it meanwhile.
       if (at === usageEpoch.current) setUsage(snapshot.usage);
       setWarning(snapshot.warning);
-      // Todo data rides the same snapshot: no new Channel event, command or
-      // wire variant. This also refreshes new / resume / delete session.
-      setTodos(snapshot.todos);
+      // The Todo projection rides the same snapshot: no new Channel event,
+      // command or wire variant. A late older snapshot must not overwrite the
+      // newest one, and neither may one taken against a previous session.
+      if (seq === todoRequestSeq.current) setTodos(snapshot.todos);
       return snapshot;
     } catch (e) {
       setError(errorMessage(e));
@@ -153,17 +163,17 @@ export default function App() {
     ) {
       setRunning(false);
     }
-    // `message` events drive the title/model/context refresh (ticket 06)
-    // and the sidebar row (title / time / message count) refresh (spec:
-    // message events drive both the sidebar and the top bar).
-    // `compacted` is the only event a manual compaction emits, and the host has
-    // already folded the summary request into the session usage by then, so it
-    // must recalibrate too — otherwise ↑/↓ and the context badge keep the
-    // pre-compaction values until the next turn ends.
-    const last = pending[pending.length - 1];
+    // A batch refreshes when it contains any of these events, wherever in
+    // the batch they land: reading only the last event's kind missed batches
+    // that end in `usage` / `tool_result`. `compacted` is the only event a
+    // manual compaction emits; `turn_finished` must stay a trigger.
     if (
-      pending.some((e) => e.kind === "compacted") ||
-      (last && (last.kind === "message" || last.kind === "turn_finished"))
+      pending.some(
+        (e) =>
+          e.kind === "message" ||
+          e.kind === "compacted" ||
+          e.kind === "turn_finished",
+      )
     ) {
       void refreshSnapshot();
       void refreshSessions();
@@ -188,8 +198,10 @@ export default function App() {
     setCardNotice(null);
     setCardPending(false);
     // A session swap must never show the previous session's Todo list, even
-    // if the fresh snapshot lands a beat later.
-    setTodos([]);
+    // if the fresh snapshot lands a beat later. Bumping the fence also stops
+    // an in-flight snapshot from the old session from writing it back.
+    todoRequestSeq.current += 1;
+    setTodos(EMPTY_TODO_PROJECTION);
     setTodoCollapsed(false);
   }, []);
 

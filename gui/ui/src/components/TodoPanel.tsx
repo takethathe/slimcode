@@ -1,26 +1,26 @@
 // The standalone Todo panel (ADR-0032, GLOSSARY "Todo panel"): a bordered
-// panel above the Cards, data-independent. The list arrives with the Session
-// snapshot, not through the Card generator: it registers no Card kind, never
-// enters the cards array, and is unaffected by LRU / regeneration / the
-// three-card cap (ADR-0030 D1/D2/D4). Click the header to fold; the fold
-// keeps the `done/total` progress visible.
+// panel above the Cards, data-independent. The Todo projection arrives with
+// the Session snapshot, not through the Card generator: it registers no Card
+// kind, never enters the cards array, and is unaffected by LRU /
+// regeneration / the three-card cap (ADR-0030 D1/D2/D4). The panel only
+// paints the finished rows and literal markers it receives. Click the header
+// to fold; the fold keeps the `done/total` progress visible.
 
-import type { Todo } from "../types";
-import { TODO_MARK, todoWindow } from "../todo";
+import type { TodoProjection } from "../types";
 
 export function TodoPanel({
   todos,
   collapsed,
   onToggle,
 }: {
-  todos: Todo[];
+  todos: TodoProjection;
   collapsed: boolean;
   onToggle: () => void;
 }) {
   // Empty state: the whole panel is hidden and takes no space.
-  if (todos.length === 0) return null;
+  if (todos.total === 0) return null;
 
-  const { rows, total, done } = todoWindow(todos);
+  const { rows, total, done } = todos;
 
   return (
     <section
@@ -57,7 +57,7 @@ export function TodoPanel({
               {/* Plain text, never a form control and never the Markdown
                   renderer: `- [*]` is not GFM and must survive verbatim. */}
               <span className="shrink-0 select-none font-mono text-slate-400">
-                {TODO_MARK[todo.status]}
+                {todo.mark}
               </span>
               <span
                 className={

@@ -273,10 +273,10 @@ not an input control.
 _Avoid_: task, checklist item, Card, 待办
 
 **Todo panel**:
-A frontend's display unit for the Todo list, independent of the Card view and of the Card
+A frontend's display unit for the Todo projection, independent of the Card view and of the Card
 generator, and holding no authority over the Todo list. In the TUI it is a fixed panel above the
 Prompt input; in the GUI 前端 it is a standalone panel above the Cards in the Card view column.
-Hidden when the Todo list is empty and collapsible when it is not.
+Hidden when the Todo projection is empty and collapsible when it is not.
 _Avoid_: Card, widget, sidebar, task-board
 
 **Todo snapshot**:
@@ -290,6 +290,15 @@ never part of the summary text injected into the Context, never rewritten by the
 sent to the provider. A checkpoint from a log written before Todos existed carries none and
 replays from an empty Todo list.
 _Avoid_: summary, checkpoint todos, 待办快照
+
+**Todo projection**:
+The read-only value a Todo panel renders: the Todo list as one clipped five-row window with the
+whole list's counts, derived fresh from the current Message history by `todo::project` and never
+cached, persisted, or carried across Sessions. Rows arrive finished — window already clipped and
+literal markers already stamped — so no adapter or frontend recomputes them. Distinct from the
+Todo list (the full ordered Todos), the Todo snapshot (the state persisted at a Compaction) and
+the Todo panel (the display unit).
+_Avoid_: Todo view, view model, clipped list, window state
 
 **Input history**:
 The previously submitted Prompts in an interactive frontend, persisted across runs; a frontend concern, not part of a Session.
@@ -395,7 +404,7 @@ The frontend-agnostic unit a Renderer consumes (turn marker, streamed text fragm
 _Avoid_: RenderText, view model
 
 **RenderItem**:
-The TUI's own display vocabulary: what the CLI's TUI adapter produces from a DisplayItem, and from CLI-owned state that is not an agent event (notices, errors, prompts, branch, session change, token usage), before the TUI applies it (`App::apply`) to its transcript. `RenderItem::TodoList` carries the Todo panel rows derived from Message history; `App::apply` routes that variant to the panel state, not to the transcript. Distinct from DisplayItem (frontend-agnostic) and from Entry (the TUI's transcript model).
+The TUI's own display vocabulary: what the CLI's TUI adapter produces from a DisplayItem, and from CLI-owned state that is not an agent event (notices, errors, prompts, branch, session change, token usage), before the TUI applies it (`App::apply`) to its transcript. `RenderItem::TodoList` carries the finished rows of the Todo projection; `App::apply` routes that variant to the panel state, not to the transcript. Distinct from DisplayItem (frontend-agnostic) and from Entry (the TUI's transcript model).
 _Avoid_: view model, ui event, display item
 
 **Effect**:

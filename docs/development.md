@@ -143,8 +143,13 @@ fold：`slimcode_core::todo` 的 `save` / `restore` / `replay`，经 `slimcode-a
   `next:`（失败时先来一行 `error: …`，且 `ToolResult` 事件标为失败），只有成功的 `list` 带 query
   时才多一行 `match: N of M`；重放停在 `call_id`，同一批次的兄弟调用不会把错误、query 或副作用
   串进来；`tool_result_text` 是只取文本的便捷入口；
-- `window_start(items, size)` 是 5 行窗口的唯一 case table，CLI 用它裁剪 TUI 行，`gui/ui/src/todo.ts`
-  在 TypeScript 侧镜像同一组用例；
+- `project(messages)` 是双前端唯一的派生出口：replay 出完整 Todo list，裁出最多五行窗口，
+  给每行盖好字面 marker，并随值带上全量的 `total` / `done`（`TodoProjection`）。CLI adapter 只把
+  finished rows 映射成显示 tone，GUI 宿主把同一个值镜像进 `SessionSnapshot.todos`，TUI 与
+  `TodoPanel.tsx` 都只画收到的行，不再各自裁剪窗口或生成 marker。窗口 helper 与窗口常量是 core
+  的私有实现，唯一一组 Rust 表驱动 case 就落在 `project` 上；没有 TypeScript 镜像，也不需要跨语言
+  golden。工具结果仍走 `replay` 生成**完整清单**，不是 projection；projection 从不落盘、
+  不跨 Session 复用；
 - `CompactSummary` 因此多了一个 `todo_snapshot` 可选字段（`serde(default)`），旧日志缺字段按空清单
   起步，`to_llm` 仍返回 `None`，快照不进模型上下文。
 

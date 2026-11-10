@@ -82,15 +82,26 @@ export type SessionInfo = {
   messages: number;
 };
 
-/** One entry of the Session's Todo list (GLOSSARY: Todo / Todo list). The
- *  host derives it from Message history; the GUI is read-only. */
+/** The three states a Todo can hold; also carried on each finished row for styling. */
 export type TodoStatus = "pending" | "in_progress" | "completed";
 
-export type Todo = {
+/** One finished row of the Todo projection (GLOSSARY: Todo projection). The
+ *  host derives it from Message history; the GUI is read-only and paints
+ *  `mark` verbatim instead of recomputing a three-state table. */
+export type TodoProjectionRow = {
   /** Monotonic id assigned by the `todo` tool, never reused. */
   id: number;
   title: string;
+  /** Literal checklist marker produced by the host's derivation. */
+  mark: string;
   status: TodoStatus;
+};
+
+export type TodoProjection = {
+  rows: TodoProjectionRow[];
+  /** Counts over the whole Todo list, not just the visible rows. */
+  total: number;
+  done: number;
 };
 
 export type SessionSnapshot = {
@@ -102,7 +113,7 @@ export type SessionSnapshot = {
   usage: TokenUsage;
   warning: string | null;
   /** Derived by the host from Message history; empty for a fresh session. */
-  todos: Todo[];
+  todos: TodoProjection;
 };
 
 export type GuiSettings = {

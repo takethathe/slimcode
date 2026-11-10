@@ -16,7 +16,14 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import App from "./App";
 import type { CardEvent, CardSnapshot } from "./cards";
-import type { GuiWireEvent, SessionSnapshot, Todo, TokenUsage } from "./types";
+import type {
+  GuiWireEvent,
+  SessionSnapshot,
+  TodoProjection,
+  TodoProjectionRow,
+  TodoStatus,
+  TokenUsage,
+} from "./types";
 
 // The host seam is stubbed wholesale: these tests hand-drive the wire events,
 // so nothing here needs a Tauri runtime.
@@ -59,6 +66,23 @@ function usage(prompt: number, completion: number, cached = 0): TokenUsage {
   };
 }
 
+const EMPTY_TODO_PROJECTION: TodoProjection = { rows: [], total: 0, done: 0 };
+
+// A hand-built projection: the DOM tests feed finished rows, never a window.
+function todoRow(id: number, status: TodoStatus, title: string): TodoProjectionRow {
+  const mark =
+    status === "pending" ? "- [ ]" : status === "in_progress" ? "- [*]" : "- [x]";
+  return { id, title, mark, status };
+}
+
+function projection(rows: TodoProjectionRow[]): TodoProjection {
+  return {
+    rows,
+    total: rows.length,
+    done: rows.filter((row) => row.status === "completed").length,
+  };
+}
+
 function snapshot(value: TokenUsage, percent = 0): SessionSnapshot {
   return {
     id: "s1",
@@ -68,12 +92,12 @@ function snapshot(value: TokenUsage, percent = 0): SessionSnapshot {
     messages: [],
     usage: value,
     warning: null,
-    todos: [],
+    todos: EMPTY_TODO_PROJECTION,
   };
 }
 
-function snapshotWithTodos(todos: Todo[]): SessionSnapshot {
-  return { ...snapshot(usage(0, 0)), todos };
+function snapshotWithRows(rows: TodoProjectionRow[]): SessionSnapshot {
+  return { ...snapshot(usage(0, 0)), todos: projection(rows) };
 }
 
 // The queue callback the host streams events on; captured from the Compact
@@ -120,6 +144,29 @@ async function mountApp(): Promise<void> {
   await waitFor(() => expect(emitCard).not.toBeNull());
   fireEvent.click(screen.getByRole("button", { name: "Compact" }));
   await waitFor(() => expect(emit).not.toBeNull());
+}
+
+// The default rAF stub flushes inline, so every event is its own batch. These
+// tests hold the frames back to drive one real multi-event batch at a time.
+function holdFlushes(): () => void {
+  const frames: FrameRequestCallback[] = [];
+  vi.stubGlobal("requestAnimationFrame", (cb: FrameRequestCallback) => {
+    frames.push(cb);
+    return frames.length;
+  });
+  return () => {
+    act(() => {
+      for (const cb of frames.splice(0)) cb(0);
+    });
+  };
+}
+
+function assistantMessage(): GuiWireEvent {
+  return {
+    kind: "message",
+    message: { kind: "llm", role: "assistant", parts: [] },
+    usage: null,
+  };
 }
 
 describe("Usage HUD recalibration", () => {
@@ -239,22 +286,20 @@ describe("Card view", () => {
 // The Todo list rides the Session snapshot (ADR-0032 D5): these exercise the
 // App-level wiring, not just the panel's props (ticket 04).
 describe("Todo panel from the Session snapshot", () => {
-  const oldTodo: Todo = { id: 1, title: "old session", status: "pending" };
+  const oldRow = todoRow(1, "pending", "old session");
 
-  it("renders the Todo list the host put in the mount snapshot", async () => {
-    host.getSession.mockResolvedValue(snapshotWithTodos([oldTodo]));
+  it("renders the Todo projection the host put in the mount snapshot", async () => {
+    host.getSession.mockResolvedValue(snapshotWithRows([oldRow]));
     await mountApp();
     expect(screen.getByText("1. old session")).toBeTruthy();
     expect(screen.getByText("0/1")).toBeTruthy();
   });
 
-  it("replaces the Todo list from a snapshot refreshed by `compacted`", async () => {
-    host.getSession.mockResolvedValue(snapshotWithTodos([oldTodo]));
+  it("replaces the Todo projection from a snapshot refreshed by `compacted`", async () => {
+    host.getSession.mockResolvedValue(snapshotWithRows([oldRow]));
     await mountApp();
     host.getSession.mockResolvedValue(
-      snapshotWithTodos([
-        { id: 7, title: "after compaction", status: "completed" },
-      ]),
+      snapshotWithRows([todoRow(7, "completed", "after compaction")]),
     );
 
     act(() => emit?.({ kind: "compacted", before: 100, after: 50 }));
@@ -266,10 +311,10 @@ describe("Todo panel from the Session snapshot", () => {
     expect(screen.getByText("1/1")).toBeTruthy();
   });
 
-  it("hides the previous session's Todo list on a new session", async () => {
-    host.getSession.mockResolvedValue(snapshotWithTodos([oldTodo]));
+  it("hides the previous session's Todo projection on a new session", async () => {
+    host.getSession.mockResolvedValue(snapshotWithRows([oldRow]));
     await mountApp();
-    host.getSession.mockResolvedValue(snapshotWithTodos([]));
+    host.getSession.mockResolvedValue(snapshotWithRows([]));
 
     fireEvent.click(screen.getByRole("button", { name: "New session" }));
 
@@ -279,17 +324,15 @@ describe("Todo panel from the Session snapshot", () => {
     expect(screen.queryByRole("region", { name: "Todo" })).toBeNull();
   });
 
-  it("shows the resumed session's Todo list instead of the old one", async () => {
-    host.getSession.mockResolvedValue(snapshotWithTodos([oldTodo]));
+  it("shows the resumed session's Todo projection instead of the old one", async () => {
+    host.getSession.mockResolvedValue(snapshotWithRows([oldRow]));
     host.listSessions.mockResolvedValue([
       { id: "s2", title: "other session", modified: 1, messages: 1 },
     ]);
     await mountApp();
     expect(screen.getByText("1. old session")).toBeTruthy();
     host.getSession.mockResolvedValue(
-      snapshotWithTodos([
-        { id: 9, title: "resumed session", status: "in_progress" },
-      ]),
+      snapshotWithRows([todoRow(9, "in_progress", "resumed session")]),
     );
 
     fireEvent.click(screen.getByText("other session"));
@@ -298,5 +341,87 @@ describe("Todo panel from the Session snapshot", () => {
       expect(screen.getByText("9. resumed session")).toBeTruthy(),
     );
     expect(screen.queryByText("1. old session")).toBeNull();
+  });
+
+  it("refreshes when a batch ends in a non-message event", async () => {
+    await mountApp();
+    const flush = holdFlushes();
+    host.getSession.mockResolvedValue(
+      snapshotWithRows([todoRow(5, "pending", "after the batch")]),
+    );
+
+    act(() => {
+      emit?.(assistantMessage());
+      emit?.({ kind: "usage", usage: usage(1, 1) });
+    });
+    flush();
+
+    await waitFor(() =>
+      expect(screen.getByText("5. after the batch")).toBeTruthy(),
+    );
+    expect(host.getSession).toHaveBeenCalledTimes(2);
+  });
+
+  it("keeps `turn_finished` as a refresh trigger", async () => {
+    await mountApp();
+    const flush = holdFlushes();
+    host.getSession.mockResolvedValue(
+      snapshotWithRows([todoRow(6, "in_progress", "after the turn")]),
+    );
+
+    act(() => {
+      emit?.({ kind: "text", text: "partial" });
+      emit?.({ kind: "turn_finished", stop_reason: "completed" });
+    });
+    flush();
+
+    await waitFor(() =>
+      expect(screen.getByText("6. after the turn")).toBeTruthy(),
+    );
+  });
+
+  it("ignores a late older snapshot after a newer one wrote the panel", async () => {
+    await mountApp();
+    const flush = holdFlushes();
+    let resolveOlder: ((value: SessionSnapshot) => void) | null = null;
+    let resolveNewer: ((value: SessionSnapshot) => void) | null = null;
+    host.getSession
+      .mockImplementationOnce(
+        () =>
+          new Promise<SessionSnapshot>((resolve) => {
+            resolveOlder = resolve;
+          }),
+      )
+      .mockImplementationOnce(
+        () =>
+          new Promise<SessionSnapshot>((resolve) => {
+            resolveNewer = resolve;
+          }),
+      );
+
+    act(() => emit?.(assistantMessage()));
+    flush();
+    await waitFor(() => expect(host.getSession).toHaveBeenCalledTimes(2));
+
+    act(() => emit?.({ kind: "turn_finished", stop_reason: "completed" }));
+    flush();
+    await waitFor(() => expect(host.getSession).toHaveBeenCalledTimes(3));
+
+    await act(async () => {
+      resolveNewer?.(
+        snapshotWithRows([todoRow(2, "completed", "newer snapshot")]),
+      );
+    });
+    await waitFor(() =>
+      expect(screen.getByText("2. newer snapshot")).toBeTruthy(),
+    );
+
+    await act(async () => {
+      resolveOlder?.(
+        snapshotWithRows([todoRow(1, "pending", "stale snapshot")]),
+      );
+    });
+    expect(screen.getByText("2. newer snapshot")).toBeTruthy();
+    expect(screen.queryByText("1. stale snapshot")).toBeNull();
   });
 });

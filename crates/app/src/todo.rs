@@ -4,18 +4,11 @@
 //! tool results); this module is the boundary every frontend and the
 //! compaction writer call. `save` folds a live history into the snapshot a
 //! Compaction persists, `restore` rebuilds the list from that snapshot plus
-//! the calls recorded after it, and `replay_todos` is the one-shot derivation
-//! used by the TUI and GUI. There is deliberately no other state holder: a
-//! resumed Session, the TUI and the GUI all derive the same list.
-
-use crate::AgentMessage;
+//! the calls recorded after it, and `project` is the single derivation exit
+//! the two Todo panels consume. There is deliberately no other state holder:
+//! a resumed Session, the TUI and the GUI all derive the same value.
 
 pub use slimcode_core::todo::{
-    Todo, TodoAction, TodoList, TodoSnapshot, TodoStatus, WINDOW, replay, restore, save,
-    window_start,
+    Todo, TodoAction, TodoList, TodoProjection, TodoProjectionRow, TodoSnapshot, TodoStatus,
+    project, replay, restore, save,
 };
-
-/// The current Todo list of a Session, derived from its Message history.
-pub fn replay_todos(messages: &[AgentMessage]) -> TodoList {
-    replay(messages)
-}

@@ -65,11 +65,11 @@ pub enum RenderItem {
     /// none, and `meta` is the preformatted right column — while the library
     /// owns the selection, the layout and the `*`/`›` markers.
     SessionPicker { rows: Vec<SessionRow> },
-    /// The Todo panel above the input box: CLI-owned, already clipped to the
-    /// five-row window. The library owns the three-state height, the fold row,
-    /// the `Ctrl+T` key and the literal checklist markers; the CLI owns the
-    /// data. `total` / `done` feed the folded progress line even when the
-    /// window hides some rows.
+    /// The Todo panel above the input box: CLI-owned finished rows from the
+    /// Todo projection, already clipped to the five-row window. The library
+    /// owns the three-state height, the fold row and the `Ctrl+T` key, but
+    /// neither clips rows nor invents a checklist marker. `total` / `done`
+    /// feed the folded progress line even when the window hides some rows.
     TodoList {
         rows: Vec<TodoRow>,
         total: usize,
@@ -77,20 +77,23 @@ pub enum RenderItem {
     },
 }
 
-/// One checklist row. The state is the TUI's own three-state marker so the
-/// library never names an app/runtime type.
+/// One finished checklist row. `mark` is the literal marker the Todo
+/// projection produced; `tone` is a display-only choice the CLI adapter made,
+/// so the library never names an app/runtime type.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TodoRow {
     pub id: u64,
     pub title: String,
-    pub state: TodoState,
+    pub mark: String,
+    pub tone: TodoTone,
 }
 
+/// How a finished row is painted. It carries no domain state and no marker.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum TodoState {
-    Pending,
-    InProgress,
-    Completed,
+pub enum TodoTone {
+    Normal,
+    Accent,
+    Muted,
 }
 
 /// One row of the session picker: the id the CLI loads when the row is picked,

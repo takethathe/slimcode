@@ -10,8 +10,9 @@ list would disappear exactly when the plan matters most.
 We add **Todo list** as a Session-level domain concept: the agent maintains it through one
 `todo` tool, both frontends show it read-only, and no new wire event is introduced.
 
-Source spec: `.scratch/todo/spec.md`, tickets `.scratch/todo/issues/01..05`. Terms: **Todo
-list** / **Todo** / **Todo panel** / **Todo snapshot** / **CompactSummary** / **Kept tail** /
+Source spec: `.scratch/todo/spec.md`, tickets `.scratch/todo/issues/01..05`. Revision source:
+`.scratch/todo-projection/spec.md` and its `issues/01..04`. Terms: **Todo list** / **Todo** /
+**Todo panel** / **Todo projection** / **Todo snapshot** / **CompactSummary** / **Kept tail** /
 **Message history** / **Card view** / **Card** (`GLOSSARY.md`).
 
 ## Decisions
@@ -118,9 +119,29 @@ The window is recomputed on every change, with no manual scrolling: with no `in_
 show the last five; otherwise keep **every** `in_progress` row visible — one row of context
 above the first, scrolled just enough that the last one fits whenever the span allows it;
 anchor on the first one when the span is wider than the window; and when more than five are in
-progress show the first five. The Rust fold owns the case table;
-the CLI applies it for the TUI and `todo.ts` mirrors it in TypeScript for the GUI, with the
-same table-driven cases on both sides.
+progress show the first five.
+
+**Revised in place after the TypeScript mirror was superseded.** The original D6 applied the
+case table twice: the CLI applied it for the TUI and `todo.ts` mirrored it in TypeScript for
+the GUI, with the same table-driven cases on both sides. That left three copies of the window
+and marker rules (Rust fold, CLI adapter, TypeScript) with no equivalence assertion between
+them. `slimcode-core` now owns one **Todo projection**: `project` replays the Message history,
+clips the window, stamps every row with the literal `TodoStatus::mark()` and returns the
+finished rows plus whole-list counts. Both the CLI adapter and the GUI host consume that one
+value; `RenderItem::TodoList` and `SessionSnapshot.todos` keep their names but carry only
+finished rows. One Rust table-driven case set is the sole authority, the window helper and
+window constant are private implementation, and the TypeScript mirror, its cases and the
+TUI's status-to-marker table are deleted. No cross-language golden test replaces them:
+with one implementation, equivalence has nothing left to compare.
+
+D1, D5 and D9 keep their original wording as the dated decision record; this revision is the
+authority for the shipped names. `replay_todos` is gone with no alias: the one fold is
+`slimcode-core::todo::replay` (re-exported by `slimcode-app`), and the panels call `project`,
+which composes it. The tool result still renders the full list, not the projection. On the
+GUI pull path the snapshot refresh now fires when a batch **contains** any `message`,
+`turn_finished` or `compacted` event rather than only when the last event has one of those
+kinds, and a dedicated request sequence stops a late older snapshot (or one from a previous
+Session) from overwriting the panel. Neither change adds a wire variant.
 
 ### D7 — The fold is local UI state
 
@@ -173,17 +194,23 @@ the `kept_count` skip across layers.
 ## Consequences
 
 - `slimcode-core` gains the Todo model, the action parser, the `save` / `restore` / `replay`
-  fold, the tool-result renderer and the window function; `AgentMessage::CompactSummary` gains
-  one optional field. The core runner special-cases exactly one tool name when building a
-  result message.
-- `slimcode-app` re-exports the derivation as `replay_todos` (plus `save` / `restore`),
-  registers the eighth tool and writes the Todo snapshot with `save` during compaction. `slimcode-tui` gains one `RenderItem` variant,
-  a three-state dock height and a `Ctrl+T` key; the CLI adapter owns the clipping. The GUI
-  host adds a `todos` field to `SessionSnapshot`; `gui/ui` gains `todo.ts`, `TodoPanel.tsx` and
-  two local state fields.
-- The only new test seam is the Todo fold in `slimcode-core`, exercised through the app-layer
-  function. Everything else reuses existing seams: tool-set assertions, compaction and
-  session-load tests, `TestBackend` buffer assertions, jsdom component tests and devshot.
+  fold, the `project` projection, the private window function and the tool-result renderer;
+  `AgentMessage::CompactSummary` gains one optional field. The core runner special-cases
+  exactly one tool name when building a result message.
+- `slimcode-app` re-exports `replay` / `project` (plus `save` / `restore`), registers the
+  eighth tool and writes the Todo snapshot with `save` during compaction. `slimcode-tui`
+  gains one `RenderItem` variant, a three-state dock height and a `Ctrl+T` key; the CLI
+  adapter maps projection rows to display tones but no longer clips. The GUI host adds a
+  `todos` field to `SessionSnapshot`; `gui/ui` gains `TodoPanel.tsx` and two local state
+  fields. `replay_todos` was deleted with no alias once both production callers migrated.
+- The TypeScript mirror (`gui/ui/src/todo.ts`), its table-driven cases and the component
+  cases that asserted clipping were superseded and deleted: D6 now records the single
+  projection seam. This is a correction to D6 under the same decision number, not a new ADR;
+  the older dated ADRs keep their wording as historical records.
+- The only new test seam is the Todo projection in `slimcode-core`, exercised through the
+  app-layer function. Everything else reuses existing seams: tool-set assertions, compaction
+  and session-load tests, `TestBackend` buffer assertions, jsdom component tests, a host-side
+  snapshot serialization test and devshot.
 - Three pre-existing documentation discrepancies were noticed and recorded here without
   changing behaviour: ADR-0025 D1's "immediately before" is looser than the load code (which
   skips older checkpoints in between); one load-test comment says an older checkpoint "drops
@@ -193,7 +220,10 @@ the `kept_count` skip across layers.
   "seven tools" wording: they are dated records of what those decisions shipped, not a
   description of the current tool set. The current-count prose (README, `docs/user-manual.md`,
   `docs/development.md`, `GLOSSARY.md`, the SDK docs) and the tool-set assertions all say
-  eight. Superseding decisions are written as a new ADR rather than by rewriting history.
+  eight. Superseding decisions are written as a new ADR rather than by rewriting history. The
+  in-place correction to D6 above is not a superseding decision: it fixes a mis-stated
+  implementation detail within this ADR, keeps the decision number and leaves every other
+  decision and the older dated ADRs untouched.
 - A Todo list lives exactly as long as its Message history: it survives resume and compaction,
   starts empty in a new Session, and is invisible to one-shot CLI, SDK and FFI consumers.
   Checkbox interaction, subtasks, priorities and manual scrolling remain out of scope.

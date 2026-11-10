@@ -599,7 +599,7 @@ mod tests {
         assert_eq!(snapshot.next_id, 2);
         // The live compacted history replays to the same state: the snapshot
         // is the base and the Kept tail is skipped by `kept_count`.
-        assert_eq!(crate::todo::replay_todos(&compacted), *snapshot);
+        assert_eq!(crate::todo::replay(&compacted), *snapshot);
     }
 
     #[test]

@@ -9,6 +9,9 @@ import type { Spec } from "@json-render/core";
 
 import { CardView } from "./CardView";
 import type { CardState } from "../cards";
+import type { TodoProjection } from "../types";
+
+const EMPTY_TODO_PROJECTION: TodoProjection = { rows: [], total: 0, done: 0 };
 
 afterEach(cleanup);
 
@@ -49,7 +52,7 @@ function panel(cards: CardState[], overrides: Partial<Parameters<typeof CardView
       notice={null}
       onToggle={() => {}}
       onGenerate={() => {}}
-      todos={[]}
+      todos={EMPTY_TODO_PROJECTION}
       todoCollapsed={false}
       onToggleTodo={() => {}}
       {...overrides}
