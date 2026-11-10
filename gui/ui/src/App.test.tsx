@@ -16,7 +16,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import App from "./App";
 import type { CardEvent, CardSnapshot } from "./cards";
-import type { GuiWireEvent, SessionSnapshot, TokenUsage } from "./types";
+import type { GuiWireEvent, SessionSnapshot, Todo, TokenUsage } from "./types";
 
 // The host seam is stubbed wholesale: these tests hand-drive the wire events,
 // so nothing here needs a Tauri runtime.
@@ -70,6 +70,10 @@ function snapshot(value: TokenUsage, percent = 0): SessionSnapshot {
     warning: null,
     todos: [],
   };
+}
+
+function snapshotWithTodos(todos: Todo[]): SessionSnapshot {
+  return { ...snapshot(usage(0, 0)), todos };
 }
 
 // The queue callback the host streams events on; captured from the Compact
@@ -229,5 +233,70 @@ describe("Card view", () => {
     );
     // The conversation's banner never learns about a Card failure (D8).
     expect(screen.queryByText("card generation already running")).toBeNull();
+  });
+});
+
+// The Todo list rides the Session snapshot (ADR-0032 D5): these exercise the
+// App-level wiring, not just the panel's props (ticket 04).
+describe("Todo panel from the Session snapshot", () => {
+  const oldTodo: Todo = { id: 1, title: "old session", status: "pending" };
+
+  it("renders the Todo list the host put in the mount snapshot", async () => {
+    host.getSession.mockResolvedValue(snapshotWithTodos([oldTodo]));
+    await mountApp();
+    expect(screen.getByText("1. old session")).toBeTruthy();
+    expect(screen.getByText("0/1")).toBeTruthy();
+  });
+
+  it("replaces the Todo list from a snapshot refreshed by `compacted`", async () => {
+    host.getSession.mockResolvedValue(snapshotWithTodos([oldTodo]));
+    await mountApp();
+    host.getSession.mockResolvedValue(
+      snapshotWithTodos([
+        { id: 7, title: "after compaction", status: "completed" },
+      ]),
+    );
+
+    act(() => emit?.({ kind: "compacted", before: 100, after: 50 }));
+
+    await waitFor(() =>
+      expect(screen.getByText("7. after compaction")).toBeTruthy(),
+    );
+    expect(screen.queryByText("1. old session")).toBeNull();
+    expect(screen.getByText("1/1")).toBeTruthy();
+  });
+
+  it("hides the previous session's Todo list on a new session", async () => {
+    host.getSession.mockResolvedValue(snapshotWithTodos([oldTodo]));
+    await mountApp();
+    host.getSession.mockResolvedValue(snapshotWithTodos([]));
+
+    fireEvent.click(screen.getByRole("button", { name: "New session" }));
+
+    await waitFor(() =>
+      expect(screen.queryByText("1. old session")).toBeNull(),
+    );
+    expect(screen.queryByRole("region", { name: "Todo" })).toBeNull();
+  });
+
+  it("shows the resumed session's Todo list instead of the old one", async () => {
+    host.getSession.mockResolvedValue(snapshotWithTodos([oldTodo]));
+    host.listSessions.mockResolvedValue([
+      { id: "s2", title: "other session", modified: 1, messages: 1 },
+    ]);
+    await mountApp();
+    expect(screen.getByText("1. old session")).toBeTruthy();
+    host.getSession.mockResolvedValue(
+      snapshotWithTodos([
+        { id: 9, title: "resumed session", status: "in_progress" },
+      ]),
+    );
+
+    fireEvent.click(screen.getByText("other session"));
+
+    await waitFor(() =>
+      expect(screen.getByText("9. resumed session")).toBeTruthy(),
+    );
+    expect(screen.queryByText("1. old session")).toBeNull();
   });
 });

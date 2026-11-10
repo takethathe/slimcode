@@ -395,7 +395,7 @@ The frontend-agnostic unit a Renderer consumes (turn marker, streamed text fragm
 _Avoid_: RenderText, view model
 
 **RenderItem**:
-The TUI's own display vocabulary: what the CLI's TUI adapter produces from a DisplayItem, and from CLI-owned state that is not an agent event (notices, errors, prompts, branch, session change, token usage), before the TUI applies it (`App::apply`) to its transcript. Distinct from DisplayItem (frontend-agnostic) and from Entry (the TUI's transcript model).
+The TUI's own display vocabulary: what the CLI's TUI adapter produces from a DisplayItem, and from CLI-owned state that is not an agent event (notices, errors, prompts, branch, session change, token usage), before the TUI applies it (`App::apply`) to its transcript. `RenderItem::TodoList` carries the Todo panel rows derived from Message history; `App::apply` routes that variant to the panel state, not to the transcript. Distinct from DisplayItem (frontend-agnostic) and from Entry (the TUI's transcript model).
 _Avoid_: view model, ui event, display item
 
 **Effect**:

@@ -17,14 +17,10 @@ export function TodoPanel({
   collapsed: boolean;
   onToggle: () => void;
 }) {
-  // Empty state: the whole card is hidden and takes no space.
+  // Empty state: the whole panel is hidden and takes no space.
   if (todos.length === 0) return null;
 
-  const { rows, hiddenBefore, hiddenAfter, total, done } = todoWindow(todos);
-  const clipped = hiddenBefore + hiddenAfter > 0;
-  const range = clipped
-    ? ` · rows ${hiddenBefore + 1}–${hiddenBefore + rows.length}/${total}`
-    : "";
+  const { rows, total, done } = todoWindow(todos);
 
   return (
     <section
@@ -44,7 +40,6 @@ export function TodoPanel({
         </span>
         <span className="font-mono text-xs text-slate-400">
           {done}/{total}
-          {range}
         </span>
         <span aria-hidden="true" className="text-slate-400">
           {collapsed ? "‹" : "›"}

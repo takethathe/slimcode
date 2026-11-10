@@ -567,7 +567,7 @@ agent 在启动目录内可用八种工具：`read`、`write`、`edit`、`bash`�
 顺序显示、结果按模型返回顺序写入会话历史）；模型也可对相互依赖的任务返回单个调用、
 多轮串行完成。工具失败会以 `Error: …` 反馈给模型供其自行纠正。
 
-`todo` 维护当前会话的一份 Todo 清单，用 `action` 区分 `add`（新增，需 `title`）、
+`todo` 维护当前会话的一份 Todo list，用 `action` 区分 `add`（新增，需 `title`）、
 `delete` / `update`（按 `id`）、`list`（可带 `query` 搜索）。每次调用都返回当前完整清单
 与一行 `next:` 提示（`list` 带 `query` 时另有一行 `match: N of M`，但不裁剪清单）；条目
 状态为 `pending` / `in_progress` / `completed`。清单由会话消息

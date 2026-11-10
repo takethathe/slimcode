@@ -280,11 +280,19 @@ fn fold(
             if call.name != TOOL_NAME {
                 continue;
             }
-            if let Ok(action) = parse_action_str(&call.arguments) {
-                last_action = Some(action.clone());
-                match list.apply(action) {
-                    Ok(()) => last_error = None,
-                    Err(error) => last_error = Some(error),
+            match parse_action_str(&call.arguments) {
+                Ok(action) => {
+                    last_action = Some(action.clone());
+                    match list.apply(action) {
+                        Ok(()) => last_error = None,
+                        Err(error) => last_error = Some(error),
+                    }
+                }
+                // A malformed call has no action and no outcome of its own: it
+                // must not inherit the previous call's query or error.
+                Err(_) => {
+                    last_action = None;
+                    last_error = None;
                 }
             }
             if stop_at == Some(call.id.as_str()) {
@@ -332,27 +340,48 @@ fn replay_scoped(
     )
 }
 
-/// The tool result text for one finished call: the full current list plus one
-/// `next:` hint, with an `error:` line first when validation or an unknown id
-/// failed. Every action returns the same shape — the whole list, never a
-/// filtered subset — so the model never needs a follow-up `list` to find an
-/// id. A `list` with a query adds one `match:` line above the rows. Replay
-/// stops at `call_id`, so a sibling call in the same batch can neither leak
-/// its error into this result nor appear in it before it has run.
+/// The text of one finished `todo` call. See [`tool_result`] for the full
+/// outcome, which also carries the success flag.
 pub fn tool_result_text(
     history: &[AgentMessage],
     call_id: Option<&str>,
     error: Option<&str>,
 ) -> String {
+    tool_result(history, call_id, error).text
+}
+
+/// The outcome of one finished `todo` call: the text the model reads and
+/// whether the call succeeded. The tool itself only validates arguments, so a
+/// replay failure (an unknown id) must fail the `ToolResult` event too —
+/// otherwise the UI paints a success block around an `error:` line.
+pub struct ToolReply {
+    pub text: String,
+    pub ok: bool,
+}
+
+/// Build the tool result for one finished call: the full current list plus one
+/// `next:` hint, with an `error:` line first when validation or an unknown id
+/// failed. Every action returns the same shape — the whole list, never a
+/// filtered subset — so the model never needs a follow-up `list` to find an
+/// id. A successful `list` with a query adds one `match:` line above the
+/// rows; an error reply never carries an annotation from another call.
+/// Replay stops at `call_id`, so a sibling call in the same batch can neither
+/// leak its error into this result nor appear in it before it has run.
+pub fn tool_result(
+    history: &[AgentMessage],
+    call_id: Option<&str>,
+    error: Option<&str>,
+) -> ToolReply {
     let (list, apply_error, last_action) = replay_scoped(history, call_id);
     let error = error.map(str::to_string).or(apply_error);
+    let ok = error.is_none();
     let mut out = String::new();
-    if let Some(error) = error {
+    if let Some(error) = &error {
         out.push_str("error: ");
-        out.push_str(&error);
+        out.push_str(error);
         out.push('\n');
     }
-    if let Some(TodoAction::List { query: Some(query) }) = last_action {
+    if let Some(TodoAction::List { query: Some(query) }) = last_action.filter(|_| ok) {
         out.push_str(&format!(
             "match: {} of {} Todo(s) match {query:?}\n",
             list.search(Some(&query)).len(),
@@ -363,7 +392,7 @@ pub fn tool_result_text(
     out.push('\n');
     out.push_str("next: ");
     out.push_str(&next_hint(&list));
-    out
+    ToolReply { text: out, ok }
 }
 
 fn next_hint(list: &TodoList) -> String {
@@ -724,6 +753,47 @@ mod tests {
         assert!(
             none.starts_with("match: 0 of 1 Todo(s) match \"missing\"\n- [ ] 1. write the tool\n"),
             "{none}"
+        );
+    }
+
+    #[test]
+    fn a_malformed_call_does_not_inherit_the_previous_query_match_line() {
+        let history = vec![
+            todo_call_with_id("call_1", &add("render the panel")),
+            todo_call_with_id("call_2", r#"{"action":"list","query":"panel"}"#),
+            todo_call_with_id("call_3", r#"{"action":"nope"}"#),
+        ];
+        let text = tool_result_text(&history, Some("call_3"), Some("unknown action"));
+        assert!(text.starts_with("error: unknown action\n"), "{text}");
+        assert!(!text.contains("match:"), "{text}");
+        assert!(text.contains("- [ ] 1. render the panel"), "{text}");
+        assert!(text.contains("\nnext: "), "{text}");
+    }
+
+    #[test]
+    fn a_tool_result_marks_replay_and_validation_failures_as_unsuccessful() {
+        let history = vec![
+            todo_call_with_id("call_1", &add("write the tool")),
+            todo_call_with_id("call_2", r#"{"action":"delete","id":9}"#),
+        ];
+        let good = tool_result(&history, Some("call_1"), None);
+        assert!(good.ok);
+        assert!(good.text.contains("\nnext: "));
+
+        let failed = tool_result(&history, Some("call_2"), None);
+        assert!(!failed.ok);
+        assert!(
+            failed.text.starts_with("error: unknown Todo id 9\n"),
+            "{}",
+            failed.text
+        );
+
+        let validation = tool_result(&history, Some("call_1"), Some("bad arguments"));
+        assert!(!validation.ok);
+        assert!(
+            validation.text.starts_with("error: bad arguments\n"),
+            "{}",
+            validation.text
         );
     }
 

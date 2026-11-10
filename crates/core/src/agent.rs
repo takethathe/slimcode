@@ -788,20 +788,24 @@ impl<'a> AgentRunner<'a> {
         tc: &ToolCall,
         res: Result<String, String>,
     ) -> Result<AgentMessage, String> {
-        let ok = res.is_ok();
+        let mut ok = res.is_ok();
         // The `todo` tool keeps no in-memory state: its result text is the
         // Todo list replayed from the history the runner is about to store,
         // stopping at this very call, so the model and both panels always read
         // one derived state and a sibling call in the same batch cannot leak
         // its error or its effects into this result (ADR-0032). A validation
         // error becomes an `error:` line instead of the runner's generic
-        // `Error: …` prefix, with the unchanged list.
+        // `Error: …` prefix, with the unchanged list. The same replay owns the
+        // success flag: an unknown id fails the call even though `Tool::run`
+        // only validated the arguments.
         let content = if tc.name == crate::todo::TOOL_NAME {
-            crate::todo::tool_result_text(
+            let reply = crate::todo::tool_result(
                 &state.messages,
                 Some(tc.id.as_str()),
                 res.as_ref().err().map(String::as_str),
-            )
+            );
+            ok = reply.ok;
+            reply.text
         } else {
             match &res {
                 Ok(body) => body.clone(),
@@ -1439,6 +1443,42 @@ mod tests {
         assert!(events.iter().any(
             |e| matches!(e, AgentEvent::ToolResult { name, ok: true, .. } if name == "get_weather")
         ));
+    }
+
+    #[test]
+    fn a_todo_call_with_an_unknown_id_emits_a_failed_tool_result() {
+        // The `todo` tool only validates arguments; the unknown id is found
+        // while replaying the history into the result text. The ToolResult
+        // event must still report the failed call as failed.
+        let todo = Tool::new(
+            crate::todo::TOOL_NAME,
+            "Manage the session Todo list",
+            serde_json::json!({"type": "object"}),
+            |args| crate::todo::parse_action(&args).map(|_| "recorded".to_string()),
+        );
+        let script = vec![
+            vec![
+                tc_start(0, "call_1", crate::todo::TOOL_NAME),
+                tc_args(0, r#"{"action":"delete","id":9}"#),
+                done_tools(),
+            ],
+            vec![t("done"), done_stop()],
+        ];
+        let (messages, _, _, events) = run(script, vec![todo], RunConfig::default()).unwrap();
+        let tool_msg = messages.iter().find(|m| m.role() == &Role::Tool).unwrap();
+        assert!(
+            tool_msg
+                .text_content()
+                .starts_with("error: unknown Todo id 9"),
+            "{}",
+            tool_msg.text_content()
+        );
+        assert!(
+            events.iter().any(
+                |e| matches!(e, AgentEvent::ToolResult { name, ok: false, .. } if name == crate::todo::TOOL_NAME)
+            ),
+            "the failed Todo call must not be reported as successful"
+        );
     }
 
     // --- per-message events (ticket 02) ------------------------------------

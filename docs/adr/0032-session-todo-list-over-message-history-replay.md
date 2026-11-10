@@ -47,7 +47,9 @@ unknown id. A `list` with a `query` adds one `match: N of M Todo(s) match "…"`
 rows and still returns the whole list — search must never narrow the state the model sees, or a
 `list` would silently become a different contract from every other action. An unknown id
 leaves the list unchanged and is an explicit error, never a silent
-no-op. "Seven tools" becomes "eight tools" in the tool-set assertions, the SDK equivalence
+no-op. An error reply keeps exactly that shape: it never inherits a `match:` line from an
+earlier call, and the `ToolResult` event reports `ok: false` even though the tool itself only
+validated the arguments (see D3). "Seven tools" becomes "eight tools" in the tool-set assertions, the SDK equivalence
 commentary, the Engine preset vocabulary and the user/development docs.
 
 **Rejected**: four independent tools (`todo_add` / `todo_delete` / `todo_update` / `todo_list`),

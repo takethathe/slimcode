@@ -4,7 +4,7 @@
 
 一个用 Rust 编写的 AI coding agent CLI。输入一条 prompt，agent 会在目标目录内运行
 `read` / `write` / `edit` / `bash` / `grep` / `find` / `ls` / `todo` 八种工具循环完成任务，
-其中 `todo` 维护会话级 Todo 清单，TUI 与 GUI 以只读面板展示；
+其中 `todo` 维护会话级 Todo list，TUI 与 GUI 以只读面板展示；
 支持流式输出、token 用量统计与可恢复的会话（追加式 JSONL 会话日志，ADR-0009）。
 除命令行（one-shot / 全屏 TUI）外还有一个桌面 GUI（Tauri + React），两者共用同一套会话日志
 与配置；同一套 agent 能力也可作为 `slimcode-sdk` / C ABI（FFI）被其它前端内嵌。

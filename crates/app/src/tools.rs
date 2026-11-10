@@ -14,8 +14,9 @@ use slimcode_core::todo;
 use slimcode_core::tools::files;
 
 /// The `todo` tool only validates its flat arguments: the Todo list has no
-/// in-memory authority, so the tool result text is built from Message history
-/// by the core runner (see `slimcode_core::todo::tool_result_text`).
+/// in-memory authority, so the core runner derives both the result text and
+/// the call's success flag from Message history (see
+/// `slimcode_core::todo::tool_result`).
 fn todo_tool() -> Tool {
     Tool::new(
         todo::TOOL_NAME,

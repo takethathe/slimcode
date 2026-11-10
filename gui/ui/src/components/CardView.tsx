@@ -2,8 +2,10 @@
 // renders each Card independently. The Transcript and the panel scroll on
 // their own; collapsing hands the width back to the conversation.
 //
-// The panel owns no Card truth: everything it paints comes from the reducer
-// state (`cards.ts`), which comes from the host's event channel.
+// The Cards own no truth: everything they paint comes from the reducer state
+// (`cards.ts`), which comes from the host's event channel. The standalone
+// Todo panel above them is fed separately by the Session snapshot, not by
+// that reducer.
 
 import type { Todo } from "../types";
 import type { CardState } from "../cards";

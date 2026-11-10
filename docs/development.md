@@ -139,9 +139,10 @@ fold：`slimcode_core::todo` 的 `save` / `restore` / `replay`，经 `slimcode-a
   `next_id` 跟着快照走，删除的 id 不会被重新发放；
 - `save(messages)` 折叠整段 live history，是压缩的写侧；`restore(snapshot, messages)` 以快照为起点
   折叠其后的 `todo` 调用；`replay(messages)` = 读 checkpoint + 跳过 `1 + kept_count` + `restore`；
-- `tool_result_text(history, call_id, error)` 生成 `todo` 工具的结果文本：完整清单 + 一行 `next:`
-  （失败时先来一行 `error: …`），`list` 带 query 时多一行 `match: N of M`；重放停在 `call_id`，
-  同一批次的兄弟调用不会把错误或副作用串进来；
+- `tool_result(history, call_id, error)` 生成 `todo` 工具的结果文本与 `ok` 标志：完整清单 + 一行
+  `next:`（失败时先来一行 `error: …`，且 `ToolResult` 事件标为失败），只有成功的 `list` 带 query
+  时才多一行 `match: N of M`；重放停在 `call_id`，同一批次的兄弟调用不会把错误、query 或副作用
+  串进来；`tool_result_text` 是只取文本的便捷入口；
 - `window_start(items, size)` 是 5 行窗口的唯一 case table，CLI 用它裁剪 TUI 行，`gui/ui/src/todo.ts`
   在 TypeScript 侧镜像同一组用例；
 - `CompactSummary` 因此多了一个 `todo_snapshot` 可选字段（`serde(default)`），旧日志缺字段按空清单

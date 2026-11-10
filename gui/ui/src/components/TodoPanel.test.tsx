@@ -50,6 +50,13 @@ describe("TodoPanel", () => {
     expect(screen.getByText("1. task 1")).toBeTruthy();
   });
 
+  it("keeps the folded line to done/total without a window range", () => {
+    render(<Harness todos={list(8)} initial />);
+    expect(screen.getByText("0/8")).toBeTruthy();
+    expect(screen.queryByText(/rows/)).toBeNull();
+    expect(screen.queryByRole("listitem")).toBeNull();
+  });
+
   it("renders all three markers itself as literal text", () => {
     render(
       <Harness
