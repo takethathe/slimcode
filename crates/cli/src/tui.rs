@@ -29,9 +29,7 @@ use slimcode_app::skills::{
     PreparedPrompt, Skill, SkillScope, SkillStore, is_builtin_command, parse_install_args,
     prepare_user_prompt,
 };
-use slimcode_sdk::{
-    AgentSession, AgentSessionOptions, Provider, SdkEvent, Tool, create_agent_session,
-};
+use slimcode_sdk::{AgentSession, Provider, SdkEvent, Tool, create_agent_session};
 use slimcode_tui::app::{App, Effect};
 use slimcode_tui::git::{current_branch, terminal_title};
 use slimcode_tui::handler::{
@@ -254,11 +252,13 @@ struct Inner {
 /// The SDK assembles everything else: the session store under the pinned home,
 /// the provider and tools (`deps` for a host / test seam, the SDK defaults
 /// otherwise), skill discovery (from the explicit `skills` snapshot) and
-/// context-file discovery. The frozen startup config rides along as overrides,
-/// which win in the SDK's four-layer resolution — so a new session reproduces
-/// the values the CLI resolved at startup instead of re-reading `config.toml`
-/// (ADR-0016). `session_id` resumes a persisted session (`/session`) instead of
-/// starting fresh.
+/// context-file discovery. The frozen startup config rides along as overrides
+/// (`crate::session_options`, the one home of the freezing rule), which win in
+/// the SDK's four-layer resolution — so a new session reproduces the values the
+/// CLI resolved at startup instead of re-reading `config.toml` (ADR-0016).
+/// This path appends only what is its own: `session_id` resumes a persisted
+/// session (`/session`) instead of starting fresh, and an injected `deps`
+/// supplies the provider and tools.
 fn open_session(
     cwd: &Path,
     home: &Path,
@@ -267,13 +267,7 @@ fn open_session(
     deps: Option<&SessionDeps>,
     session_id: Option<String>,
 ) -> Result<Inner, String> {
-    let mut options = AgentSessionOptions::new(Some(cwd.to_path_buf()))
-        .with_home(home.to_path_buf())
-        .with_base_url(config.base_url.clone())
-        .with_model(config.model.clone())
-        .with_api_key(config.api_key.clone())
-        .with_cache(config.cache)
-        .with_skills(skills.clone());
+    let mut options = crate::session_options::frozen_session_options(cwd, home, config, &skills);
     if let Some(id) = session_id {
         options = options.with_session_id(id);
     }

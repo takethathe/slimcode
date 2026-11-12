@@ -13,12 +13,13 @@ use slimcode_core::agent::{CancelToken, Tool};
 use slimcode_core::todo;
 use slimcode_core::tools::files;
 
-/// The `todo` tool only validates its flat arguments: the Todo list has no
-/// in-memory authority, so the core runner derives both the result text and
-/// the call's success flag from Message history (see
-/// `slimcode_core::todo::tool_result`).
+/// The `todo` tool declares that it needs Message history: the Todo list has no
+/// in-memory authority, so the tool itself folds the history — stopping at its
+/// own call — into the full list and the call's success flag (ADR-0032 D3).
+/// `run` therefore returns the real outcome instead of a placeholder a runner
+/// would have to recognise and overwrite.
 fn todo_tool() -> Tool {
-    Tool::new(
+    Tool::with_history(
         todo::TOOL_NAME,
         "Manage the session Todo list: add, delete, update or list items.",
         json!({
@@ -40,7 +41,13 @@ fn todo_tool() -> Tool {
             },
             "required": ["action"]
         }),
-        move |args| todo::parse_action(&args).map(|_| "recorded".to_string()),
+        |history, call, args| {
+            todo::tool_result(
+                history,
+                Some(call.id.as_str()),
+                todo::parse_action(&args).err().as_deref(),
+            )
+        },
     )
 }
 
@@ -77,9 +84,49 @@ pub fn build_tools_with_cancel(cwd: &Path, cancel: &CancelToken) -> Vec<Tool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::Value;
+    use slimcode_core::agent::{ToolCall, ToolOutcome};
+    use slimcode_core::session::{AgentMessage, Message, Role};
     use std::fs;
     use std::thread;
     use std::time::{Duration, Instant};
+
+    /// Call a tool the way the runner does — one call plus the history that
+    /// precedes it — without going through `dispatch`. The synthetic call's
+    /// arguments are the parsed value re-serialised, so a tool that reads
+    /// `call.arguments` re-reads what it was handed.
+    fn run_in(tool: &Tool, history: &[AgentMessage], args: Value) -> ToolOutcome {
+        let call = ToolCall {
+            id: "call_1".to_string(),
+            name: tool.spec.name.clone(),
+            arguments: args.to_string(),
+        };
+        (tool.run)(history, &call, args)
+    }
+
+    /// Call a tool that ignores history.
+    fn run(tool: &Tool, args: Value) -> ToolOutcome {
+        run_in(tool, &[], args)
+    }
+
+    /// The successful text of a call; panics when the call failed.
+    fn ok(tool: &Tool, args: Value) -> String {
+        let outcome = run(tool, args);
+        assert!(outcome.ok, "expected success, got: {}", outcome.text);
+        outcome.text
+    }
+
+    /// A one-call assistant message: the history shape a tool that declares it
+    /// needs history reads its own effects from.
+    fn call_message(id: &str, name: &str, args: &str) -> AgentMessage {
+        let mut message = Message::text(Role::Assistant, "");
+        message.tool_calls.push(ToolCall {
+            id: id.to_string(),
+            name: name.to_string(),
+            arguments: args.to_string(),
+        });
+        AgentMessage::Llm(message)
+    }
 
     #[test]
     fn build_tools_exposes_the_eight_tools() {
@@ -96,24 +143,44 @@ mod tests {
     }
 
     #[test]
-    fn todo_tool_validates_its_flat_arguments() {
+    fn todo_tool_derives_its_result_from_message_history() {
         let tools = build_tools(&std::env::temp_dir());
         let todo = tools.iter().find(|t| t.spec.name == "todo").unwrap();
-        assert_eq!(
-            (todo.run)(serde_json::json!({"action": "add", "title": "ship it"})).unwrap(),
-            "recorded"
-        );
         assert!(
             todo.spec
                 .description
                 .starts_with("Manage the session Todo list")
         );
+
+        // The history already carries this very call, so the fold applies the
+        // `add` and the model reads the whole list as of the call.
+        let history = vec![call_message(
+            "call_1",
+            "todo",
+            r#"{"action":"add","title":"ship it"}"#,
+        )];
+        let outcome = run_in(
+            todo,
+            &history,
+            serde_json::json!({"action": "add", "title": "ship it"}),
+        );
+        assert!(outcome.ok, "{}", outcome.text);
+        assert!(
+            outcome.text.starts_with("- [ ] 1. ship it\n"),
+            "{}",
+            outcome.text
+        );
+        assert!(outcome.text.contains("\nnext: "), "{}", outcome.text);
+
+        // Argument validation fails the call itself, with the shared prefix.
         for args in [
             serde_json::json!({}),
             serde_json::json!({"action": "add"}),
             serde_json::json!({"action": "nope"}),
         ] {
-            assert!((todo.run)(args).is_err());
+            let failed = run(todo, args);
+            assert!(!failed.ok, "{}", failed.text);
+            assert!(failed.text.starts_with("Error: "), "{}", failed.text);
         }
     }
 
@@ -126,8 +193,7 @@ mod tests {
 
         let tools = build_tools(&dir);
         let read = tools.iter().find(|t| t.spec.name == "read").unwrap();
-        let out = (read.run)(serde_json::json!({"path": "hello.txt"})).unwrap();
-        assert_eq!(out, "world");
+        assert_eq!(ok(read, serde_json::json!({"path": "hello.txt"})), "world");
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -141,11 +207,13 @@ mod tests {
         let tools = build_tools(&dir);
         let read = tools.iter().find(|t| t.spec.name == "read").unwrap();
         // Full read is byte-identical to the file.
-        let full = (read.run)(serde_json::json!({"path": "hello.txt"})).unwrap();
+        let full = ok(read, serde_json::json!({"path": "hello.txt"}));
         assert_eq!(full, "one\ntwo\nthree\nfour\nfive\n");
         // A 1-indexed offset/limit window returns exactly those lines.
-        let sliced =
-            (read.run)(serde_json::json!({"path": "hello.txt", "offset": 3, "limit": 2})).unwrap();
+        let sliced = ok(
+            read,
+            serde_json::json!({"path": "hello.txt", "offset": 3, "limit": 2}),
+        );
         assert_eq!(sliced, "three\nfour");
         let _ = fs::remove_dir_all(&dir);
     }
@@ -180,7 +248,7 @@ mod tests {
 
         // Run `sleep 30` on a worker thread; cancel shortly after it starts.
         let handle =
-            thread::spawn(move || (bash.run)(serde_json::json!({ "command": "sleep 30" })));
+            thread::spawn(move || run(&bash, serde_json::json!({ "command": "sleep 30" })));
         thread::sleep(Duration::from_millis(300));
         let started = Instant::now();
         cancel.cancel();
@@ -194,8 +262,9 @@ mod tests {
             "cancel must not wait for `sleep 30`: took {elapsed:?}"
         );
         assert!(
-            matches!(&result, Err(e) if e.contains("cancelled")),
-            "expected a cancelled marker, got: {result:?}"
+            !result.ok && result.text.contains("cancelled"),
+            "expected a cancelled marker, got: {}",
+            result.text
         );
         let _ = fs::remove_dir_all(&dir);
     }
@@ -208,7 +277,7 @@ mod tests {
         let cancel = CancelToken::new();
         let tools = build_tools_with_cancel(&dir, &cancel);
         let bash = tools.into_iter().find(|t| t.spec.name == "bash").unwrap();
-        let out = (bash.run)(serde_json::json!({ "command": "echo hi" })).unwrap();
+        let out = ok(&bash, serde_json::json!({ "command": "echo hi" }));
         assert_eq!(out.trim(), "hi");
         assert!(!cancel.is_cancelled());
         let _ = fs::remove_dir_all(&dir);

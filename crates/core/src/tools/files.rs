@@ -540,6 +540,7 @@ pub fn edit_tool(cwd: impl Into<PathBuf>) -> Tool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::agent::{ToolCall, ToolOutcome};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     static COUNTER: AtomicUsize = AtomicUsize::new(0);
@@ -554,8 +555,29 @@ mod tests {
         dir
     }
 
-    fn run(tool: &Tool, args: Value) -> Result<String, String> {
-        (tool.run)(args)
+    /// Call a file tool the way the runner does — no history, one synthetic
+    /// call — and return its outcome.
+    fn run(tool: &Tool, args: Value) -> ToolOutcome {
+        let call = ToolCall {
+            id: "call_1".to_string(),
+            name: tool.spec.name.clone(),
+            arguments: args.to_string(),
+        };
+        (tool.run)(&[], &call, args)
+    }
+
+    /// The successful text of a call; panics when the call failed.
+    fn ok(tool: &Tool, args: Value) -> String {
+        let outcome = run(tool, args);
+        assert!(outcome.ok, "expected success, got: {}", outcome.text);
+        outcome.text
+    }
+
+    /// The failure text of a call; panics when the call succeeded.
+    fn err(tool: &Tool, args: Value) -> String {
+        let outcome = run(tool, args);
+        assert!(!outcome.ok, "expected failure, got: {}", outcome.text);
+        outcome.text
     }
 
     #[test]
@@ -563,7 +585,7 @@ mod tests {
         let cwd = temp_cwd();
         fs::write(cwd.join("a.txt"), "hello\nworld\n").unwrap();
         let t = read_tool(&cwd);
-        let out = run(&t, serde_json::json!({"path": "a.txt"})).unwrap();
+        let out = ok(&t, serde_json::json!({"path": "a.txt"}));
         assert_eq!(out, "hello\nworld\n");
     }
 
@@ -571,7 +593,7 @@ mod tests {
     fn read_missing_file_errors() {
         let cwd = temp_cwd();
         let t = read_tool(&cwd);
-        let err = run(&t, serde_json::json!({"path": "nope.txt"})).unwrap_err();
+        let err = err(&t, serde_json::json!({"path": "nope.txt"}));
         assert!(err.contains("nope.txt"), "err: {err}");
     }
 
@@ -579,7 +601,7 @@ mod tests {
     fn read_directory_errors() {
         let cwd = temp_cwd();
         let t = read_tool(&cwd);
-        let err = run(&t, serde_json::json!({"path": "."})).unwrap_err();
+        let err = err(&t, serde_json::json!({"path": "."}));
         assert!(err.contains("directory"), "err: {err}");
     }
 
@@ -633,14 +655,13 @@ mod tests {
         fs::write(cwd.join("a.txt"), &content).unwrap();
         let t = read_tool(&cwd);
         // Full read unchanged (no range args).
-        let out = run(&t, serde_json::json!({"path": "a.txt"})).unwrap();
+        let out = ok(&t, serde_json::json!({"path": "a.txt"}));
         assert_eq!(out, content);
         // Sliced read returns exactly the requested 1-indexed window.
-        let out = run(
+        let out = ok(
             &t,
             serde_json::json!({"path": "a.txt", "offset": 3, "limit": 2}),
-        )
-        .unwrap();
+        );
         assert_eq!(out, "line 3\nline 4");
     }
 
@@ -652,17 +673,15 @@ mod tests {
         let t = read_tool(&cwd);
         // Negative / fractional offsets are not valid 1-indexed lines: the
         // arg is ignored and the whole file is returned.
-        let out = run(
+        let out = ok(
             &t,
             serde_json::json!({"path": "a.txt", "offset": -3, "limit": 2}),
-        )
-        .unwrap();
+        );
         assert_eq!(out, content);
-        let out = run(
+        let out = ok(
             &t,
             serde_json::json!({"path": "a.txt", "offset": 2.5, "limit": 1}),
-        )
-        .unwrap();
+        );
         assert_eq!(out, content);
     }
 
@@ -670,11 +689,10 @@ mod tests {
     fn write_creates_parent_dirs_and_content() {
         let cwd = temp_cwd();
         let t = write_tool(&cwd);
-        let out = run(
+        let out = ok(
             &t,
             serde_json::json!({"path": "sub/dir/b.txt", "content": "hi"}),
-        )
-        .unwrap();
+        );
         assert!(out.contains("2 bytes"), "out: {out}");
         assert_eq!(fs::read_to_string(cwd.join("sub/dir/b.txt")).unwrap(), "hi");
     }
@@ -684,7 +702,7 @@ mod tests {
         let cwd = temp_cwd();
         fs::write(cwd.join("x.txt"), "old").unwrap();
         let t = write_tool(&cwd);
-        run(&t, serde_json::json!({"path": "x.txt", "content": "new"})).unwrap();
+        ok(&t, serde_json::json!({"path": "x.txt", "content": "new"}));
         assert_eq!(fs::read_to_string(cwd.join("x.txt")).unwrap(), "new");
     }
 
@@ -693,7 +711,7 @@ mod tests {
         let cwd = temp_cwd();
         fs::write(cwd.join("greet.txt"), "hello").unwrap();
         let t = bash_tool(&cwd);
-        let out = run(&t, serde_json::json!({"command": "cat greet.txt && pwd"})).unwrap();
+        let out = ok(&t, serde_json::json!({"command": "cat greet.txt && pwd"}));
         assert!(out.contains("hello"));
         assert!(out.contains(&cwd.display().to_string()), "out: {out}");
     }
@@ -702,7 +720,7 @@ mod tests {
     fn bash_stderr_joined_into_output() {
         let cwd = temp_cwd();
         let t = bash_tool(&cwd);
-        let out = run(&t, serde_json::json!({"command": "echo out; echo err >&2"})).unwrap();
+        let out = ok(&t, serde_json::json!({"command": "echo out; echo err >&2"}));
         assert!(out.contains("out"));
         assert!(out.contains("err"));
     }
@@ -711,7 +729,7 @@ mod tests {
     fn bash_nonzero_exit_is_error_with_output() {
         let cwd = temp_cwd();
         let t = bash_tool(&cwd);
-        let err = run(&t, serde_json::json!({"command": "echo boom >&2; exit 3"})).unwrap_err();
+        let err = err(&t, serde_json::json!({"command": "echo boom >&2; exit 3"}));
         assert!(err.contains("3"), "err: {err}");
         assert!(err.contains("boom"));
     }
@@ -725,11 +743,10 @@ mod tests {
         )
         .unwrap();
         let t = grep_tool(&cwd);
-        let out = run(
+        let out = ok(
             &t,
             serde_json::json!({"pattern": "todo", "path": "code.rs"}),
-        )
-        .unwrap();
+        );
         assert!(out.contains("code.rs:2:"), "out: {out}");
     }
 
@@ -740,7 +757,7 @@ mod tests {
         fs::write(cwd.join("src/a.rs"), "needle here\n").unwrap();
         fs::write(cwd.join("b.rs"), "nothing\n").unwrap();
         let t = grep_tool(&cwd);
-        let out = run(&t, serde_json::json!({"pattern": "needle"})).unwrap();
+        let out = ok(&t, serde_json::json!({"pattern": "needle"}));
         assert!(out.contains("a.rs"), "out: {out}");
         assert!(!out.contains("b.rs"), "out: {out}");
     }
@@ -750,7 +767,7 @@ mod tests {
         let cwd = temp_cwd();
         fs::write(cwd.join("c.txt"), "plain\n").unwrap();
         let t = grep_tool(&cwd);
-        let out = run(&t, serde_json::json!({"pattern": "zzz", "path": "c.txt"})).unwrap();
+        let out = ok(&t, serde_json::json!({"pattern": "zzz", "path": "c.txt"}));
         assert!(out.contains("no matches"), "out: {out}");
     }
 
@@ -761,12 +778,12 @@ mod tests {
         fs::write(cwd.join("src/main.rs"), "x").unwrap();
         fs::write(cwd.join("README.md"), "x").unwrap();
         let t = find_tool(&cwd);
-        let all = run(&t, serde_json::json!({})).unwrap();
+        let all = ok(&t, serde_json::json!({}));
         assert!(
             all.contains("main.rs") && all.contains("README.md"),
             "all: {all}"
         );
-        let rs = run(&t, serde_json::json!({"pattern": ".rs"})).unwrap();
+        let rs = ok(&t, serde_json::json!({"pattern": ".rs"}));
         assert!(rs.contains("main.rs"));
         assert!(!rs.contains("README.md"), "rs: {rs}");
     }
@@ -778,7 +795,7 @@ mod tests {
         fs::write(cwd.join("a.txt"), "").unwrap();
         fs::create_dir(cwd.join("dir")).unwrap();
         let t = ls_tool(&cwd);
-        let out = run(&t, serde_json::json!({})).unwrap();
+        let out = ok(&t, serde_json::json!({}));
         let lines: Vec<&str> = out.lines().collect();
         assert_eq!(lines, vec!["a.txt", "b.txt", "dir"]);
     }
@@ -788,7 +805,7 @@ mod tests {
         let cwd = temp_cwd();
         fs::write(cwd.join("f.txt"), "line1\nline2\nline3\n").unwrap();
         let t = edit_tool(&cwd);
-        let out = run(
+        let out = ok(
             &t,
             serde_json::json!({
                 "path": "f.txt",
@@ -797,8 +814,7 @@ mod tests {
                     {"oldText": "line3", "newText": "THREE"}
                 ]
             }),
-        )
-        .unwrap();
+        );
         assert!(out.contains("2 block(s)"), "out: {out}");
         assert_eq!(
             fs::read_to_string(cwd.join("f.txt")).unwrap(),
@@ -810,14 +826,13 @@ mod tests {
     fn edit_tool_missing_target_errors() {
         let cwd = temp_cwd();
         let t = edit_tool(&cwd);
-        let err = run(
+        let err = err(
             &t,
             serde_json::json!({
                 "path": "ghost.txt",
                 "edits": [{"oldText": "x", "newText": "y"}]
             }),
-        )
-        .unwrap_err();
+        );
         assert!(err.contains("ghost.txt"), "err: {err}");
     }
 }

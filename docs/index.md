@@ -12,3 +12,6 @@
 | [Engine 迁移规格](./.scratch/engine/spec.md) | 可移植 Engine 迁移规格（ADR-0031）：七阶段 phase-hook 管线、公开 Engine/Preset 接缝、event bus 投递、runtime-agnostic async 门面、trace 内建 seam、可选护栏与回滚游标、等效性验收清单与工单 |
 | [Todo 功能规格](./.scratch/todo/spec.md) | 会话级 Todo list 与双前端 Todo panel（ADR-0032）：CRUD 工具契约、replay 派生与压缩 snapshot 边界、TUI/GUI 只读渲染、五张 tickets 在 `issues/` |
 | [Todo projection 规格](./.scratch/todo-projection/spec.md) | 把双前端 Todo 派生收进单一 seam：只读 Todo projection 替换 `SessionSnapshot.todos` 的全量数组、interface 收缩与测试面收敛、GUI 快照刷新时机修复（修订 ADR-0032 D6） |
+| [架构报告剩余候选路线图](./.scratch/architecture-followup/map.md) | wayfinder 决策图：复核 2026-11-10 架构报告后只出决策清单，保留 tool result 装配边界与 frozen options 装配归一两张 grilling ticket；C2 剩余结构关注、C5 Speculative 项判不做（附证据） |
+| [Tool outcome 规格](./.scratch/tool-outcome/spec.md) | 让工具自产结果与成败：`Tool::run` 统一收 `(history, call, args)` 并返回 `ToolOutcome`，`Tool::new` 适配旧签名（构造点零改动）、新增 `Tool::with_history`、`dispatch`/`build_result` 去名字特判、失败前缀统一 `Error:`（修订 ADR-0032 D3） |
+| [Frozen options 规格](./.scratch/frozen-options/spec.md) | 把启动期会话配置的冻结收进一个基座：CLI 内新增 `frozen_session_options`（cwd / home / base URL / model / API key / cache / skills），one-shot 与 TUI 只留各自差异（不落盘、续会 id、注入 provider/工具），删除旧的 one-shot 装配函数，冻结规则获得唯一断言点 |

@@ -86,6 +86,15 @@ concurrently, results enter history in the order the model emitted them (by `ind
 flow out in completion order. A batch may hold one call (the common case) or several.
 _Avoid_: tool group, 工具组
 
+**Tool outcome**:
+The single result of one call: the text the model reads plus whether the call succeeded, in one
+value the tool itself produces. A tool whose result depends on Message history — because it keeps
+no in-memory state — declares that dependency where it is constructed; every other tool answers
+from its arguments and the constructor folds that answer into the same shape. Because one value
+carries both halves, a failed call cannot be reported as a success. Distinct from a Tool batch
+(the unit of execution) and from ToolDecision (what a pre-tool hook returns for one call).
+_Avoid_: ToolReply, tool result string, tool result tuple
+
 **Dangling tool batch**:
 A read state in which an assistant message's `tool_calls` have no matching tool results (a crash or
 cancel mid-batch), or a tool result has no matching `tool_calls`. Repaired in memory on load —

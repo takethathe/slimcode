@@ -43,23 +43,89 @@ pub use slimcode_ai::llm::{CancelToken, Delta, FinishReason, Provider, ToolSpec}
 pub use slimcode_ai::trace::{SpanRecorder, Tracer};
 pub use slimcode_ai::wire::TokenUsage;
 
+/// The prefix every failed tool result carries, so the model has one cue to
+/// recognise a failure wherever it comes from.
+pub(crate) const ERROR_PREFIX: &str = "Error: ";
+
+/// What one tool call produced: the text the model reads plus whether the call
+/// succeeded. One value carries both, so a failed call can never be reported
+/// as a success (or the other way round) — the text and the flag have a single
+/// source, the tool itself.
+#[derive(Debug, PartialEq, Eq)]
+pub struct ToolOutcome {
+    /// The `role: tool` content the model reads.
+    pub text: String,
+    /// Whether the call succeeded; drives the `ToolResult` event and the
+    /// `after_tool` hook.
+    pub ok: bool,
+}
+
+impl ToolOutcome {
+    /// A successful call carrying `text`.
+    fn success(text: String) -> Self {
+        Self { text, ok: true }
+    }
+
+    /// A failed call carrying the shared [`ERROR_PREFIX`].
+    fn failure(reason: impl std::fmt::Display) -> Self {
+        Self {
+            text: format!("{ERROR_PREFIX}{reason}"),
+            ok: false,
+        }
+    }
+
+    /// Fold the pre-outcome shape (`Ok` text / `Err` reason) into one outcome.
+    /// This is the only place the `Result`-shaped convention survives: the
+    /// constructor adapter below and the `Skip` decision, which still hands a
+    /// hook's `Result` over untouched.
+    fn from_result(res: Result<String, String>) -> Self {
+        match res {
+            Ok(text) => Self::success(text),
+            Err(err) => Self::failure(err),
+        }
+    }
+}
+
+/// The closure shape of [`Tool::run`]: the Message history that precedes the
+/// call, the call itself, and its parsed JSON arguments. Named so the field
+/// type stays readable; it is one closure shape, not a choice between shapes.
+pub type ToolRunFn = dyn Fn(&[AgentMessage], &ToolCall, Value) -> ToolOutcome + Send + Sync;
+
 /// A registered tool the agent can invoke: the schema the provider sees plus
 /// the closure that executes it.
 pub struct Tool {
     pub spec: ToolSpec,
-    /// Runs the tool against parsed JSON arguments. `Err` becomes an
-    /// `Error: …` tool message in history. `Send + Sync` so one batch of
-    /// calls can share the same tools across the worker threads of a
-    /// parallel dispatch (all tool closures capture owned data).
-    pub run: Box<dyn Fn(Value) -> Result<String, String> + Send + Sync>,
+    /// Runs the tool against parsed JSON arguments and returns its outcome.
+    /// The Message history is passed because a tool may have no in-memory
+    /// state to answer from and folds that history instead (ADR-0032); the
+    /// call is passed so such a tool can stop at itself instead of reading a
+    /// sibling's effects. `Send + Sync` so one batch of calls can share the
+    /// same tools across the worker threads of a parallel dispatch (all tool
+    /// closures capture owned data).
+    pub run: Box<ToolRunFn>,
 }
 
 impl Tool {
+    /// Register a tool that answers from its arguments alone: `Ok` is the
+    /// result text, `Err` a failure rendered with the `Error: ` prefix.
     pub fn new(
         name: impl Into<String>,
         description: impl Into<String>,
         parameters: Value,
         run: impl Fn(Value) -> Result<String, String> + Send + Sync + 'static,
+    ) -> Self {
+        Self::with_history(name, description, parameters, move |_, _, args| {
+            ToolOutcome::from_result(run(args))
+        })
+    }
+
+    /// Register a tool that declares it needs Message history: it produces its
+    /// own outcome from the history that precedes it and its own call.
+    pub fn with_history(
+        name: impl Into<String>,
+        description: impl Into<String>,
+        parameters: Value,
+        run: impl Fn(&[AgentMessage], &ToolCall, Value) -> ToolOutcome + Send + Sync + 'static,
     ) -> Self {
         Self {
             spec: ToolSpec::new(name, description, parameters),
@@ -201,14 +267,16 @@ impl Default for RunConfig {
     }
 }
 
-fn dispatch(tools: &[Tool], tc: &ToolCall) -> Result<String, String> {
-    match tools.iter().find(|t| t.spec.name == tc.name) {
-        Some(t) => {
-            let args: Value = serde_json::from_str(&tc.arguments)
-                .map_err(|e| format!("invalid tool arguments for {}: {e}", tc.name))?;
-            (t.run)(args)
-        }
-        None => Err(format!("unknown tool: {}", tc.name)),
+/// Run one call. Scheduling failures (an unknown tool, arguments that are not
+/// JSON) become failed outcomes here, so the caller has no branch left to
+/// interpret: whatever comes back is the model-facing result.
+fn dispatch(tools: &[Tool], history: &[AgentMessage], tc: &ToolCall) -> ToolOutcome {
+    let Some(tool) = tools.iter().find(|t| t.spec.name == tc.name) else {
+        return ToolOutcome::failure(format!("unknown tool: {}", tc.name));
+    };
+    match serde_json::from_str::<Value>(&tc.arguments) {
+        Ok(args) => (tool.run)(history, tc, args),
+        Err(e) => ToolOutcome::failure(format!("invalid tool arguments for {}: {e}", tc.name)),
     }
 }
 
@@ -781,38 +849,19 @@ impl<'a> AgentRunner<'a> {
     /// `after_tool` phase on it, and emit its `ToolStart`/`ToolResult` events
     /// (ADR-0015 D3: the phase and the events both happen before the log
     /// append). Returns the message to be pushed to history.
+    ///
+    /// The outcome comes straight from the tool (or from `dispatch` for a
+    /// call that never ran), so the runtime names no tool and interprets no
+    /// `Result`: the text and the success flag cannot disagree.
     fn build_result(
         &mut self,
         spec: &RunSpec,
         state: &mut RunState,
         tc: &ToolCall,
-        res: Result<String, String>,
+        outcome: ToolOutcome,
     ) -> Result<AgentMessage, String> {
-        let mut ok = res.is_ok();
-        // The `todo` tool keeps no in-memory state: its result text is the
-        // Todo list replayed from the history the runner is about to store,
-        // stopping at this very call, so the model and both panels always read
-        // one derived state and a sibling call in the same batch cannot leak
-        // its error or its effects into this result (ADR-0032). A validation
-        // error becomes an `error:` line instead of the runner's generic
-        // `Error: …` prefix, with the unchanged list. The same replay owns the
-        // success flag: an unknown id fails the call even though `Tool::run`
-        // only validated the arguments.
-        let content = if tc.name == crate::todo::TOOL_NAME {
-            let reply = crate::todo::tool_result(
-                &state.messages,
-                Some(tc.id.as_str()),
-                res.as_ref().err().map(String::as_str),
-            );
-            ok = reply.ok;
-            reply.text
-        } else {
-            match &res {
-                Ok(body) => body.clone(),
-                Err(err) => format!("Error: {err}"),
-            }
-        };
-        let mut msg = AgentMessage::tool_result(&tc.id, content);
+        let ok = outcome.ok;
+        let mut msg = AgentMessage::tool_result(&tc.id, outcome.text);
         // after_tool phase (ADR-0031): the result message, offered to the
         // pipeline before it enters history and before its events (a no-op when
         // unset).
@@ -964,20 +1013,24 @@ impl<'a> AgentRunner<'a> {
             if self.cancel.is_cancelled() {
                 return Ok(BatchSignal::Cancelled);
             }
-            let mut results: Vec<Option<Result<String, String>>> =
-                calls.iter().map(|_| None).collect();
+            let mut results: Vec<Option<ToolOutcome>> = calls.iter().map(|_| None).collect();
             let mut completion_order: Vec<usize> = Vec::new();
             for (index, decision) in decisions.iter().enumerate() {
                 if let ToolDecision::Skip(res) = decision {
-                    results[index] = Some(res.clone());
+                    results[index] = Some(ToolOutcome::from_result(res.clone()));
                     completion_order.push(index);
                 }
             }
+            // Every call in the batch reads the same history: the assistant
+            // message with its `tool_calls` is already in it, the results are
+            // not — a history-derived tool therefore stops at its own call
+            // instead of seeing a sibling's effects.
+            let history: &[AgentMessage] = &state.messages;
             let shared_cancel = self.cancel.clone();
             let tools = self.tools;
             let tracer = self.tracer.clone();
             std::thread::scope(|scope| {
-                let (tx, rx) = std::sync::mpsc::channel::<(usize, Result<String, String>)>();
+                let (tx, rx) = std::sync::mpsc::channel::<(usize, ToolOutcome)>();
                 for (index, tc) in effective.iter().enumerate() {
                     if matches!(decisions[index], ToolDecision::Skip(_)) {
                         continue;
@@ -995,11 +1048,11 @@ impl<'a> AgentRunner<'a> {
                         let mut tool_span = tracer
                             .as_ref()
                             .and_then(|t| t.start(&format!("tool.{}", tc.name)));
-                        let res = dispatch(tools, tc);
+                        let outcome = dispatch(tools, history, tc);
                         if let Some(s) = tool_span.as_mut() {
-                            s.record("ok", if res.is_ok() { "true" } else { "false" });
+                            s.record("ok", if outcome.ok { "true" } else { "false" });
                         }
-                        let _ = tx.send((index, res));
+                        let _ = tx.send((index, outcome));
                     });
                 }
                 drop(tx);
@@ -1045,22 +1098,22 @@ impl<'a> AgentRunner<'a> {
                 if self.cancel.is_cancelled() {
                     return Ok(BatchSignal::Cancelled);
                 }
-                let res = match &decisions[index] {
+                let outcome = match &decisions[index] {
                     ToolDecision::Run => {
                         // tool.{name} span around the operand call.
                         let mut tool_span = self.span(&format!("tool.{}", effective[index].name));
-                        let res = dispatch(self.tools, &effective[index]);
+                        let outcome = dispatch(self.tools, &state.messages, &effective[index]);
                         if let Some(s) = tool_span.as_mut() {
-                            s.record("ok", if res.is_ok() { "true" } else { "false" });
+                            s.record("ok", if outcome.ok { "true" } else { "false" });
                         }
                         if self.cancel.is_cancelled() {
                             return Ok(BatchSignal::Cancelled);
                         }
-                        res
+                        outcome
                     }
-                    ToolDecision::Skip(res) => res.clone(),
+                    ToolDecision::Skip(res) => ToolOutcome::from_result(res.clone()),
                 };
-                let msg = self.build_result(spec, state, &effective[index], res)?;
+                let msg = self.build_result(spec, state, &effective[index], outcome)?;
                 state.messages.push(msg.clone());
                 on_event_call(
                     &mut self.on_event,
@@ -1445,39 +1498,263 @@ mod tests {
         ));
     }
 
+    // --- the Tool interface ------------------------------------------------
+
+    /// Call a tool the way the runner does: one synthetic call plus the
+    /// history the runner would hand it. The interface under test is `Tool`,
+    /// so this stays out of `dispatch`.
+    fn run_tool(tool: &Tool, history: &[AgentMessage], args: Value) -> ToolOutcome {
+        let call = ToolCall {
+            id: "call_1".to_string(),
+            name: tool.spec.name.clone(),
+            arguments: args.to_string(),
+        };
+        (tool.run)(history, &call, args)
+    }
+
     #[test]
-    fn a_todo_call_with_an_unknown_id_emits_a_failed_tool_result() {
-        // The `todo` tool only validates arguments; the unknown id is found
-        // while replaying the history into the result text. The ToolResult
-        // event must still report the failed call as failed.
-        let todo = Tool::new(
+    fn a_plain_tool_folds_its_result_into_one_outcome() {
+        let tool = Tool::new(
+            "probe",
+            "probe",
+            serde_json::json!({"type": "object"}),
+            |args: Value| {
+                if args.get("fail").and_then(Value::as_bool).unwrap_or(false) {
+                    Err("boom".to_string())
+                } else {
+                    Ok("body".to_string())
+                }
+            },
+        );
+        assert_eq!(
+            run_tool(&tool, &[], serde_json::json!({})),
+            ToolOutcome {
+                text: "body".to_string(),
+                ok: true
+            }
+        );
+        assert_eq!(
+            run_tool(&tool, &[], serde_json::json!({"fail": true})),
+            ToolOutcome {
+                text: "Error: boom".to_string(),
+                ok: false
+            }
+        );
+    }
+
+    #[test]
+    fn a_history_tool_receives_the_history_and_its_own_call() {
+        let tool = Tool::with_history(
+            "probe",
+            "probe",
+            serde_json::json!({"type": "object"}),
+            |history, call, _args| ToolOutcome {
+                text: format!("{}:{}", history.len(), call.id),
+                ok: true,
+            },
+        );
+        let history = vec![AgentMessage::text(Role::User, "hi")];
+        assert_eq!(
+            run_tool(&tool, &history, serde_json::json!({})),
+            ToolOutcome {
+                text: "1:call_1".to_string(),
+                ok: true
+            }
+        );
+    }
+
+    /// The `todo` tool the way the app registers it: it declares that it needs
+    /// Message history and derives both the text and the success flag itself.
+    fn todo_tool() -> Tool {
+        Tool::with_history(
             crate::todo::TOOL_NAME,
             "Manage the session Todo list",
             serde_json::json!({"type": "object"}),
-            |args| crate::todo::parse_action(&args).map(|_| "recorded".to_string()),
-        );
+            |history, call, args| {
+                crate::todo::tool_result(
+                    history,
+                    Some(&call.id),
+                    crate::todo::parse_action(&args).err().as_deref(),
+                )
+            },
+        )
+    }
+
+    #[test]
+    fn a_todo_call_emits_a_successful_outcome_with_the_full_list() {
         let script = vec![
             vec![
                 tc_start(0, "call_1", crate::todo::TOOL_NAME),
-                tc_args(0, r#"{"action":"delete","id":9}"#),
+                tc_args(0, r#"{"action":"add","title":"write the spec"}"#),
                 done_tools(),
             ],
             vec![t("done"), done_stop()],
         ];
-        let (messages, _, _, events) = run(script, vec![todo], RunConfig::default()).unwrap();
+        let (messages, _, _, events) =
+            run(script, vec![todo_tool()], RunConfig::default()).unwrap();
         let tool_msg = messages.iter().find(|m| m.role() == &Role::Tool).unwrap();
+        let text = tool_msg.text_content();
+        assert!(text.starts_with("- [ ] 1. write the spec\n"), "{text}");
+        assert!(text.contains("\nnext: "), "{text}");
         assert!(
-            tool_msg
+            events.iter().any(
+                |e| matches!(e, AgentEvent::ToolResult { name, ok: true, .. } if name == crate::todo::TOOL_NAME)
+            ),
+            "a recorded Todo call must be reported as successful"
+        );
+    }
+
+    #[test]
+    fn a_todo_call_with_an_unknown_id_emits_a_failed_tool_result() {
+        // The `todo` tool validates its arguments and then replays: the unknown
+        // id is found while folding the history into the result text, and the
+        // same fold fails the call, so the ToolResult event cannot disagree
+        // with the text the model reads. The failed result still carries the
+        // unchanged list, so the model can fix the id without another call.
+        let script = vec![
+            vec![
+                tc_start(0, "call_1", crate::todo::TOOL_NAME),
+                tc_args(0, r#"{"action":"add","title":"write the spec"}"#),
+                tc_start(1, "call_2", crate::todo::TOOL_NAME),
+                tc_args(1, r#"{"action":"delete","id":9}"#),
+                done_tools(),
+            ],
+            vec![t("done"), done_stop()],
+        ];
+        let (messages, _, _, events) =
+            run(script, vec![todo_tool()], RunConfig::default()).unwrap();
+        let added = messages
+            .iter()
+            .find(|m| m.tool_call_id() == Some("call_1"))
+            .expect("the successful call has a result");
+        assert!(
+            added
                 .text_content()
-                .starts_with("error: unknown Todo id 9"),
+                .starts_with("- [ ] 1. write the spec\n"),
             "{}",
-            tool_msg.text_content()
+            added.text_content()
+        );
+        let failed = messages
+            .iter()
+            .find(|m| m.tool_call_id() == Some("call_2"))
+            .expect("the failed call has a result");
+        let text = failed.text_content();
+        assert!(text.starts_with("Error: unknown Todo id 9\n"), "{text}");
+        assert!(
+            text.contains("- [ ] 1. write the spec"),
+            "the failed result must keep the unchanged list: {text}"
         );
         assert!(
             events.iter().any(
                 |e| matches!(e, AgentEvent::ToolResult { name, ok: false, .. } if name == crate::todo::TOOL_NAME)
             ),
             "the failed Todo call must not be reported as successful"
+        );
+    }
+
+    #[test]
+    fn a_todo_call_with_a_bad_action_fails_without_a_stale_match_line() {
+        // A `list` with a query earlier in the batch really does produce a
+        // `match:` line, so the failed call's lack of one is a live assertion
+        // rather than an empty-history accident. The failed result still
+        // carries the unchanged list, letting the model retry without a
+        // separate `list` call.
+        let script = vec![
+            vec![
+                tc_start(0, "call_1", crate::todo::TOOL_NAME),
+                tc_args(0, r#"{"action":"add","title":"render the panel"}"#),
+                tc_start(1, "call_2", crate::todo::TOOL_NAME),
+                tc_args(1, r#"{"action":"list","query":"panel"}"#),
+                tc_start(2, "call_3", crate::todo::TOOL_NAME),
+                tc_args(2, r#"{"action":"nope"}"#),
+                done_tools(),
+            ],
+            vec![t("done"), done_stop()],
+        ];
+        let (messages, _, _, events) =
+            run(script, vec![todo_tool()], RunConfig::default()).unwrap();
+        let listed = messages
+            .iter()
+            .find(|m| m.tool_call_id() == Some("call_2"))
+            .expect("the queried list has a result");
+        assert!(
+            listed.text_content().starts_with("match: 1 of 1 Todo(s)"),
+            "the preceding list must carry a match line: {}",
+            listed.text_content()
+        );
+        let failed = messages
+            .iter()
+            .find(|m| m.tool_call_id() == Some("call_3"))
+            .expect("the bad action has a result");
+        let text = failed.text_content();
+        assert!(text.starts_with("Error: unknown action"), "{text}");
+        assert!(
+            text.contains("- [ ] 1. render the panel"),
+            "the failed result must keep the unchanged list: {text}"
+        );
+        assert!(text.contains("\nnext: "), "{text}");
+        assert!(!text.contains("match:"), "{text}");
+        assert!(
+            events.iter().any(
+                |e| matches!(e, AgentEvent::ToolResult { name, ok: false, .. } if name == crate::todo::TOOL_NAME)
+            ),
+            "a validation failure must be reported as a failed call"
+        );
+    }
+
+    #[test]
+    fn an_unknown_tool_becomes_a_failed_outcome() {
+        let script = vec![
+            vec![
+                tc_start(0, "call_1", "nope"),
+                tc_args(0, "{}"),
+                done_tools(),
+            ],
+            vec![t("done"), done_stop()],
+        ];
+        let (messages, _, _, events) =
+            run(script, vec![weather_tool()], RunConfig::default()).unwrap();
+        let tool_msg = messages.iter().find(|m| m.role() == &Role::Tool).unwrap();
+        assert!(
+            tool_msg
+                .text_content()
+                .starts_with("Error: unknown tool: nope"),
+            "{}",
+            tool_msg.text_content()
+        );
+        assert!(
+            events.iter().any(
+                |e| matches!(e, AgentEvent::ToolResult { name, ok: false, .. } if name == "nope")
+            ),
+            "a dispatch failure must be reported as a failed call"
+        );
+    }
+
+    #[test]
+    fn malformed_tool_arguments_become_a_failed_outcome() {
+        let script = vec![
+            vec![
+                tc_start(0, "call_1", "get_weather"),
+                tc_args(0, "not json"),
+                done_tools(),
+            ],
+            vec![t("done"), done_stop()],
+        ];
+        let (messages, _, _, events) =
+            run(script, vec![weather_tool()], RunConfig::default()).unwrap();
+        let tool_msg = messages.iter().find(|m| m.role() == &Role::Tool).unwrap();
+        assert!(
+            tool_msg
+                .text_content()
+                .starts_with("Error: invalid tool arguments for get_weather"),
+            "{}",
+            tool_msg.text_content()
+        );
+        assert!(
+            events.iter().any(
+                |e| matches!(e, AgentEvent::ToolResult { name, ok: false, .. } if name == "get_weather")
+            ),
+            "a dispatch failure must be reported as a failed call"
         );
     }
 
@@ -1863,7 +2140,7 @@ mod tests {
             ],
             vec![t("No station for Tokyo."), done_stop()],
         ];
-        let (messages, _, stop, _) =
+        let (messages, _, stop, events) =
             run(script, vec![fragile_tool()], RunConfig::default()).unwrap();
         assert_eq!(stop, StopReason::Completed);
         let tool_msg = messages.iter().find(|m| m.role() == &Role::Tool).unwrap();
@@ -1871,6 +2148,12 @@ mod tests {
             tool_msg.text_content().starts_with("Error: "),
             "got: {}",
             tool_msg.text_content()
+        );
+        assert!(
+            events.iter().any(
+                |e| matches!(e, AgentEvent::ToolResult { name, ok: false, .. } if name == "fragile_tool")
+            ),
+            "the text and the success flag must agree"
         );
         // the final assistant answer still comes through
         let last = messages.last().unwrap();

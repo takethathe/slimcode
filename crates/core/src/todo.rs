@@ -6,12 +6,15 @@
 //! so live, resumed, TUI and GUI consumers all see one derived list. `project`
 //! is the single derivation exit for both Todo panels: it clips the list to
 //! the five-row window and carries the literal markers, so no adapter or
-//! frontend recomputes them. The tool itself only validates arguments — its
-//! full-list result text is generated from the same replay, not the projection.
+//! frontend recomputes them. The `todo` tool — built in `slimcode-app` —
+//! declares that it needs Message history and returns its own [`ToolOutcome`]
+//! from the same replay; its full-list result text comes from that replay, not
+//! from the projection.
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::agent::ToolOutcome;
 use crate::session::AgentMessage;
 
 /// The name of the one Todo tool. Also the replay predicate.
@@ -393,44 +396,30 @@ pub fn project(messages: &[AgentMessage]) -> TodoProjection {
     TodoProjection { rows, total, done }
 }
 
-/// The text of one finished `todo` call. See [`tool_result`] for the full
-/// outcome, which also carries the success flag.
-pub fn tool_result_text(
-    history: &[AgentMessage],
-    call_id: Option<&str>,
-    error: Option<&str>,
-) -> String {
-    tool_result(history, call_id, error).text
-}
-
-/// The outcome of one finished `todo` call: the text the model reads and
-/// whether the call succeeded. The tool itself only validates arguments, so a
-/// replay failure (an unknown id) must fail the `ToolResult` event too —
-/// otherwise the UI paints a success block around an `error:` line.
-pub struct ToolReply {
-    pub text: String,
-    pub ok: bool,
-}
-
 /// Build the tool result for one finished call: the full current list plus one
-/// `next:` hint, with an `error:` line first when validation or an unknown id
+/// `next:` hint, with an `Error: ` line first when validation or an unknown id
 /// failed. Every action returns the same shape — the whole list, never a
 /// filtered subset — so the model never needs a follow-up `list` to find an
 /// id. A successful `list` with a query adds one `match:` line above the
 /// rows; an error reply never carries an annotation from another call.
 /// Replay stops at `call_id`, so a sibling call in the same batch can neither
 /// leak its error into this result nor appear in it before it has run.
+///
+/// Both halves of the outcome come from the same fold, so a failed replay (an
+/// unknown id) fails the call the model reads about. The `todo` tool is the
+/// only caller: it declares that it needs Message history and returns this
+/// value from its `run`.
 pub fn tool_result(
     history: &[AgentMessage],
     call_id: Option<&str>,
     error: Option<&str>,
-) -> ToolReply {
+) -> ToolOutcome {
     let (list, apply_error, last_action) = replay_scoped(history, call_id);
     let error = error.map(str::to_string).or(apply_error);
     let ok = error.is_none();
     let mut out = String::new();
     if let Some(error) = &error {
-        out.push_str("error: ");
+        out.push_str(crate::agent::ERROR_PREFIX);
         out.push_str(error);
         out.push('\n');
     }
@@ -445,7 +434,7 @@ pub fn tool_result(
     out.push('\n');
     out.push_str("next: ");
     out.push_str(&next_hint(&list));
-    ToolReply { text: out, ok }
+    ToolOutcome { text: out, ok }
 }
 
 fn next_hint(list: &TodoList) -> String {
@@ -729,13 +718,13 @@ mod tests {
     #[test]
     fn a_tool_result_returns_the_full_list_and_one_next_hint() {
         let history = vec![todo_call(&add("write the tool"))];
-        let text = tool_result_text(&history, Some("call_1"), None);
+        let text = tool_result(&history, Some("call_1"), None).text;
         assert_eq!(
             text,
             "- [ ] 1. write the tool\nnext: mark Todo 1 in_progress before starting it"
         );
-        let failed = tool_result_text(&history, Some("call_1"), Some("unknown Todo id 9"));
-        assert!(failed.starts_with("error: unknown Todo id 9\n"));
+        let failed = tool_result(&history, Some("call_1"), Some("unknown Todo id 9")).text;
+        assert!(failed.starts_with("Error: unknown Todo id 9\n"));
         assert!(failed.contains("next: "));
         assert!(failed.contains("- [ ] 1. write the tool"));
     }
@@ -746,8 +735,8 @@ mod tests {
             todo_call_with_id("call_1", &add("write the tool")),
             todo_call_with_id("call_2", r#"{"action":"delete","id":9}"#),
         ];
-        let text = tool_result_text(&history, Some("call_2"), None);
-        assert!(text.starts_with("error: unknown Todo id 9\n"), "{text}");
+        let text = tool_result(&history, Some("call_2"), None).text;
+        assert!(text.starts_with("Error: unknown Todo id 9\n"), "{text}");
         assert!(text.contains("- [ ] 1. write the tool"));
         assert!(text.contains("next: "));
     }
@@ -770,13 +759,13 @@ mod tests {
         });
         let history = vec![AgentMessage::Llm(batch)];
 
-        let first = tool_result_text(&history, Some("call_1"), None);
+        let first = tool_result(&history, Some("call_1"), None).text;
         assert_eq!(
             first,
             "- [ ] 1. first\nnext: mark Todo 1 in_progress before starting it"
         );
-        let second = tool_result_text(&history, Some("call_2"), None);
-        assert!(second.starts_with("error: unknown Todo id 9\n"), "{second}");
+        let second = tool_result(&history, Some("call_2"), None).text;
+        assert!(second.starts_with("Error: unknown Todo id 9\n"), "{second}");
         assert!(second.contains("- [ ] 1. first"), "{second}");
     }
 
@@ -787,7 +776,7 @@ mod tests {
             todo_call_with_id("call_2", &add("render the panel")),
             todo_call_with_id("call_3", r#"{"action":"list","query":"panel"}"#),
         ];
-        let text = tool_result_text(&history, Some("call_3"), None);
+        let text = tool_result(&history, Some("call_3"), None).text;
         assert!(
             text.starts_with("match: 1 of 2 Todo(s) match \"panel\"\n- [ ] 1. write the tool\n"),
             "{text}"
@@ -795,14 +784,15 @@ mod tests {
         assert!(text.contains("- [ ] 2. render the panel"), "{text}");
         assert!(text.contains("\nnext: "), "{text}");
 
-        let none = tool_result_text(
+        let none = tool_result(
             &[
                 todo_call_with_id("call_1", &add("write the tool")),
                 todo_call_with_id("call_2", r#"{"action":"list","query":"missing"}"#),
             ],
             Some("call_2"),
             None,
-        );
+        )
+        .text;
         assert!(
             none.starts_with("match: 0 of 1 Todo(s) match \"missing\"\n- [ ] 1. write the tool\n"),
             "{none}"
@@ -816,8 +806,8 @@ mod tests {
             todo_call_with_id("call_2", r#"{"action":"list","query":"panel"}"#),
             todo_call_with_id("call_3", r#"{"action":"nope"}"#),
         ];
-        let text = tool_result_text(&history, Some("call_3"), Some("unknown action"));
-        assert!(text.starts_with("error: unknown action\n"), "{text}");
+        let text = tool_result(&history, Some("call_3"), Some("unknown action")).text;
+        assert!(text.starts_with("Error: unknown action\n"), "{text}");
         assert!(!text.contains("match:"), "{text}");
         assert!(text.contains("- [ ] 1. render the panel"), "{text}");
         assert!(text.contains("\nnext: "), "{text}");
@@ -836,7 +826,7 @@ mod tests {
         let failed = tool_result(&history, Some("call_2"), None);
         assert!(!failed.ok);
         assert!(
-            failed.text.starts_with("error: unknown Todo id 9\n"),
+            failed.text.starts_with("Error: unknown Todo id 9\n"),
             "{}",
             failed.text
         );
@@ -844,7 +834,7 @@ mod tests {
         let validation = tool_result(&history, Some("call_1"), Some("bad arguments"));
         assert!(!validation.ok);
         assert!(
-            validation.text.starts_with("error: bad arguments\n"),
+            validation.text.starts_with("Error: bad arguments\n"),
             "{}",
             validation.text
         );

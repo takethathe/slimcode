@@ -43,14 +43,14 @@ endpoints handle the flat shape more reliably. The description is a single sente
 per-action contract lives in the parameter descriptions.
 
 Every action returns the same shape: the full current list rendered as three-state checklist
-lines plus one `next:` hint, with an `error: …` line first on a validation failure or an
+lines plus one `next:` hint, with an `Error: …` line first on a validation failure or an
 unknown id. A `list` with a `query` adds one `match: N of M Todo(s) match "…"` line above the
 rows and still returns the whole list — search must never narrow the state the model sees, or a
 `list` would silently become a different contract from every other action. An unknown id
 leaves the list unchanged and is an explicit error, never a silent
 no-op. An error reply keeps exactly that shape: it never inherits a `match:` line from an
-earlier call, and the `ToolResult` event reports `ok: false` even though the tool itself only
-validated the arguments (see D3). "Seven tools" becomes "eight tools" in the tool-set assertions, the SDK equivalence
+earlier call, and the `ToolResult` event reports `ok: false` — the tool's own outcome carries
+both halves (see D3). "Seven tools" becomes "eight tools" in the tool-set assertions, the SDK equivalence
 commentary, the Engine preset vocabulary and the user/development docs.
 
 **Rejected**: four independent tools (`todo_add` / `todo_delete` / `todo_update` / `todo_list`),
@@ -58,21 +58,38 @@ which would make eleven tools for no gain, and whole-list replacement, which wou
 model to re-send every item on each state change and make replay a single assignment rather
 than a real fold.
 
-### D3 — The tool validates; the runner renders the result from replay
+### D3 — A tool declares the history it needs and produces its own outcome
 
-A tool's `run` closure receives only its arguments, not Message history, yet the result must
-show the current full list. Rather than give the tool a mutable mirror that would go stale on
-resume, the `todo` tool only validates its arguments. The core runner recognises the tool name
-when building a tool-result message and generates the text with the same replay function over
-the history it is about to store. This is the single reason the fold lives in `slimcode-core`
-and is re-exported through `slimcode-app`: the runner and the frontends must share one fold.
-The model, the TUI and the GUI therefore read one derived state, and a resumed session needs
-no seeding of any in-memory mirror.
+A tool's `run` closure used to receive only its arguments, yet the `todo` result must show the
+current full list. Rather than give the tool a mutable mirror that would go stale on resume,
+the `todo` tool declares — at its construction site — that it needs Message history, and folds
+that history into a **Tool outcome**: the text the model reads plus whether the call
+succeeded. The runtime consumes the outcome as it is, so no tool name appears in
+`slimcode-core` and the result text and the `ToolResult` flag cannot disagree. A tool that
+answers from its arguments alone keeps writing `Fn(args) -> Result<String, String>`, which the
+plain constructor folds into the same outcome, and a scheduling failure (unknown tool,
+arguments that are not JSON) becomes a failed outcome at the same seam. This is the single
+reason the fold lives in `slimcode-core` and is re-exported through `slimcode-app`: the tool
+and the frontends must share one fold. The model, the TUI and the GUI therefore read one
+derived state, and a resumed session needs no seeding of any in-memory mirror.
 
 The replay for a result stops **at the call being answered**, not at the end of history. One
-assistant message can carry several `todo` calls, and the runner builds their results in order;
-folding the whole message would show call 1 the effects and the error of call 3. Stopping at
-the call id keeps each result honest and keeps a failure attached to the call that caused it.
+assistant message can carry several `todo` calls, and a later call is built while only the
+earlier calls' results exist (the serial path appends between calls; the parallel path appends
+the whole batch after every result is built). Folding the whole message instead of stopping at
+the call would show call 1 the effects and the error of call 3. The `ToolCall` is therefore
+handed to the tool alongside the history, and stopping at its id keeps each result honest and
+keeps a failure attached to the call that caused it.
+
+**Revised in place after tool outcomes replaced the name check.** The original D3 gave `run`
+only its arguments, so the runtime had to recognise `todo` by name while building the result
+message and overwrite both the text and the success flag with a replay. That left `run`'s
+return value unread, split the answer across three modules, and allowed an event to report
+success around a failure line. `Tool::run` now takes `(history, call, args)` and returns a
+`ToolOutcome`; `Tool::new` adapts the old `Fn(args) -> Result<String, String>` shape at the
+construction site, `Tool::with_history` declares the history dependency, and `build_result`
+has one path. The `ToolReply` type this replaced is deleted — no alias, no conversion. Failure
+text uses the shared `Error: ` prefix; `todo` still appends the unchanged full list.
 
 ### D4 — Compaction folds the state into a Todo snapshot; replay skips the Kept tail
 
@@ -195,8 +212,9 @@ the `kept_count` skip across layers.
 
 - `slimcode-core` gains the Todo model, the action parser, the `save` / `restore` / `replay`
   fold, the `project` projection, the private window function and the tool-result renderer;
-  `AgentMessage::CompactSummary` gains one optional field. The core runner special-cases
-  exactly one tool name when building a result message.
+  `AgentMessage::CompactSummary` gains one optional field. Every result the core runner
+  builds comes from the tool's own outcome, so no tool name is special-cased (D3, revised
+  in place).
 - `slimcode-app` re-exports `replay` / `project` (plus `save` / `restore`), registers the
   eighth tool and writes the Todo snapshot with `save` during compaction. `slimcode-tui`
   gains one `RenderItem` variant, a three-state dock height and a `Ctrl+T` key; the CLI

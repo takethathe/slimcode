@@ -139,10 +139,10 @@ fold：`slimcode_core::todo` 的 `save` / `restore` / `replay`，经 `slimcode-a
   `next_id` 跟着快照走，删除的 id 不会被重新发放；
 - `save(messages)` 折叠整段 live history，是压缩的写侧；`restore(snapshot, messages)` 以快照为起点
   折叠其后的 `todo` 调用；`replay(messages)` = 读 checkpoint + 跳过 `1 + kept_count` + `restore`；
-- `tool_result(history, call_id, error)` 生成 `todo` 工具的结果文本与 `ok` 标志：完整清单 + 一行
-  `next:`（失败时先来一行 `error: …`，且 `ToolResult` 事件标为失败），只有成功的 `list` 带 query
-  时才多一行 `match: N of M`；重放停在 `call_id`，同一批次的兄弟调用不会把错误、query 或副作用
-  串进来；`tool_result_text` 是只取文本的便捷入口；
+- `tool_result(history, call_id, error)` 是 `todo` 工具自己产出的 Tool outcome：完整清单 + 一行
+  `next:`（失败时先来一行 `Error: …`，`ToolResult` 事件同为失败——文本与成败出自同一次 fold），
+  只有成功的 `list` 带 query 时才多一行 `match: N of M`；重放停在 `call_id`，同一批次的兄弟调用
+  不会把错误、query 或副作用串进来；
 - `project(messages)` 是双前端唯一的派生出口：replay 出完整 Todo list，裁出最多五行窗口，
   给每行盖好字面 marker，并随值带上全量的 `total` / `done`（`TodoProjection`）。CLI adapter 只把
   finished rows 映射成显示 tone，GUI 宿主把同一个值镜像进 `SessionSnapshot.todos`，TUI 与
@@ -174,8 +174,11 @@ provider config seam 见 ADR-0016，扩展 seam 见下文「可移植 Engine 与
 - 工具对 provider 只是 schema：`Provider::chat(&[Message], &[ToolSpec], &ProviderConfig, &CancelToken,
   &mut dyn FnMut(Delta) -> Result<(), String>)`
   （ADR-0011 D1，config 入参见 ADR-0016，delta sink 见 ADR-0019）；
-  `core::Tool { spec: ToolSpec, run }` 是带执行闭包的包装，`Tool::new(name, description, parameters, run)`
-  照旧；loop 在每次 run 开头构建一次 `Vec<ToolSpec>`（非每请求）并交给所有 `chat` 调用；
+  `core::Tool { spec: ToolSpec, run }` 是带执行闭包的包装：`run` 收 `(history, call, args)` 并返回
+  `ToolOutcome { text, ok }`——结果与成败由工具自己给出，runtime 不认识任何具体工具名；
+  `Tool::new(name, description, parameters, run)` 照旧收 `Fn(args) -> Result<String, String>`，在构造点
+  折成 outcome（`Err` 变 `Error: …`），需要 Message history 的工具改用 `Tool::with_history` 声明
+  （`todo` 是唯一一个）；loop 在每次 run 开头构建一次 `Vec<ToolSpec>`（非每请求）并交给所有 `chat` 调用；
 - 工具事件（`ToolStart`/`ToolResult`）携带 `tool_call_id`，渲染端据此配对同名工具的多次调用；
 - 历史是 `Vec<AgentMessage>`；每条进历史的都是 LLM 变体（assistant 回复、tool 结果），
   每次 `chat` 前用 `convert(system, &messages)` 重组 wire 消息列表；
@@ -629,9 +632,10 @@ stdout 是否 TTY）：
   `app::config::merge_config_toml` 纯函数，写回后（Unix）若含 api_key 则
   chmod 600 并打印文件路径；非 TTY / 多余参数报错；不处理 cache（保持手动编辑）；
 - **one-shot**：`slimcode "<prompt>"`（可 `--cwd <dir>`、`--model <model>`、
-  `--base-url <url>`、`--api-key <key>`）建 `persist: false` 的 `AgentSession`（冻结配置 + skills
-  快照，`with_home` pin 住 home；开头的 `/skill:name` 先被 `normalize_skill_trigger` 改写为
-  `/{name}`，因为 one-shot 没有命令解析器），订阅 `Display` 事件流式渲染（`TextRenderer`），
+  `--base-url <url>`、`--api-key <key>`）建 `persist: false` 的 `AgentSession`：先取
+  `session_options::frozen_session_options` 的冻结结果（`with_home` pin 住 home + 冻结配置 +
+  skills 快照），再追加 `with_persist(false)`；开头的 `/skill:name` 先被 `normalize_skill_trigger`
+  改写为 `/{name}`（one-shot 没有命令解析器），订阅 `Display` 事件流式渲染（`TextRenderer`），
   跑一轮 `prompt`；上下文组装（skill 广告 / 环境 / context files）与八工具循环都在 SDK 内
   （ADR-0022）；**不落盘会话**（ADR-0009 D5：无交互式会话工作流（picker），与 TUI
   「首个 assistant 前失败不建文件」规则一致；`main` 里的启动 `cleanup_empty` 仍执行）；
@@ -639,7 +643,8 @@ stdout 是否 TTY）：
   `config.toml` 权限 `mode & 0o077 != 0`，stderr 打印 `chmod 600 <path>` 提示（one-shot
   与 TUI 共用此打印点，TUI 进 alternate screen 前已打过）；非 Unix 跳过；
 - **无 prompt + TTY**：交给 `tui::run`（`cli/src/tui.rs`）启动全屏 TUI（见上节）：
-  经 SDK 建首个 `AgentSession`（`with_home` + 冻结配置 + skills 快照）、建 `App` 与
+  经 SDK 建首个 `AgentSession`（同一个基座的冻结配置 + skills 快照，交互侧只追加条件续会 id 与
+  注入的 provider / tools）、建 `App` 与
   `TuiSession` handler、进 raw mode/alternate screen、
   设标题、跑 `slimcode_tui::run`、退出前恢复终端；
 - **无 prompt + 非 TTY**：在配置解析前就以明确错误退出（非零退出码）。
@@ -680,6 +685,12 @@ stdout 是否 TTY）：
   `chars/4` 估算器与 200k 窗口）从 `LiveUsageView` 组装 context 段（表驱动单测覆盖每个变体）。
   `DisplayItem` / `Renderer` / `map_event` / `usage_summary` / `run_turn` 仍全在 `app`
   （ADR-0004 未变）。
+- `session_options`：启动期会话 options 的**唯一**归属。`frozen_session_options(cwd, home, &config,
+  &skills)` 把启动时解析好的 `ProviderConfig`、pinned home、cwd 与 skills 快照组装成
+  `AgentSessionOptions`（ADR-0022 D5：override 在 SDK 四层解析里优先级最高，所以 `/new` 与续会
+  复现的是启动值而不是重读 `config.toml`）。它只搬值：不读环境、不碰文件、不解析配置。两条启动
+  路径的差异留在各自调用点（one-shot 的 `with_persist(false)`；交互式条件追加 `with_session_id`
+  与注入的 provider / tools），因此基座的签名里没有「哪条路径」的开关。
 - provider + 工具构造（默认八工具绑定会话自己的 `CancelToken`）由 `create_agent_session` 统一完成
   （ADR-0022 D3），one-shot 与 TUI 都消费 SDK 的 `AgentSession`，两端不各自实现。
 

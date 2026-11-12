@@ -17,6 +17,7 @@
 
 mod config_cmd;
 mod render;
+mod session_options;
 #[cfg(test)]
 mod testutil;
 mod tui;
@@ -102,12 +103,12 @@ fn run_once_with(
         PreparedPrompt::Skill { model_text, .. } => model_text,
         PreparedPrompt::Prompt(text) => text,
     };
-    // One-shot: a `persist: false` AgentSession (ADR-0009 D5), the resolved
-    // home pinned (so the session reads the same root startup resolved), the
-    // frozen config re-applied as the highest-precedence overrides (spec
-    // Decision 4), and the CLI's skills snapshot. The SDK discovers the
-    // AGENTS.md context files and the environment itself.
-    let session = create(one_shot_options(cwd, home, &config, skills))?;
+    // One-shot: the frozen startup options every session runs on, minus
+    // persistence (ADR-0009 D5). The SDK discovers the AGENTS.md context files
+    // and the environment itself.
+    let session = create(
+        session_options::frozen_session_options(cwd, home, &config, skills).with_persist(false),
+    )?;
     // Stream the SDK's display events into the shared renderer. The renderer
     // owns the boxed writer (the listener requires `Send + Sync`), and a
     // `Mutex` lets the `Fn` listener mutate the renderer's streaming state.
@@ -128,29 +129,6 @@ fn run_once_with(
     // message (ticket 03): no final total line, so a single-request turn does
     // not print its usage twice.
     Ok(0)
-}
-
-/// The one-shot's `AgentSessionOptions`: no persistence (ADR-0009 D5), the
-/// resolved home pinned (so the SDK uses the startup path's root instead of
-/// re-reading the environment), the frozen config re-applied as the
-/// highest-precedence overrides (spec Decision 4 — overrides beat env and
-/// `config.toml`, so the resolved values are reproduced exactly), and the
-/// CLI's skills snapshot. `max_tokens` has no options field and the CLI's
-/// config always resolves it to `None` anyway (no loss).
-fn one_shot_options(
-    cwd: &Path,
-    home: &Path,
-    config: &ProviderConfig,
-    skills: &[Skill],
-) -> AgentSessionOptions {
-    AgentSessionOptions::new(Some(cwd.to_path_buf()))
-        .with_persist(false)
-        .with_home(home.to_path_buf())
-        .with_base_url(config.base_url.clone())
-        .with_model(config.model.clone())
-        .with_api_key(config.api_key.clone())
-        .with_cache(config.cache)
-        .with_skills(skills.to_vec())
 }
 
 /// Interactive TUI (ADR-0003). The session (provider, tools, store, skills,
@@ -780,27 +758,6 @@ mod tests {
         }
     }
 
-    /// The one-shot options: no persistence (ADR-0009 D5), the resolved home
-    /// pinned, and the resolved config re-applied as the highest-precedence
-    /// overrides, so the SDK reproduces the frozen values (spec Decision 4).
-    #[test]
-    fn one_shot_options_freeze_the_resolved_config_without_persistence() {
-        let opts = one_shot_options(
-            Path::new("/proj"),
-            Path::new("/home/user"),
-            &test_config(),
-            &[test_skill()],
-        );
-        assert!(!opts.persist, "one-shot must never persist (ADR-0009 D5)");
-        assert_eq!(opts.cwd.as_deref(), Some(Path::new("/proj")));
-        assert_eq!(opts.home.as_deref(), Some(Path::new("/home/user")));
-        assert_eq!(opts.base_url.as_deref(), Some("https://example.invalid/v1"));
-        assert_eq!(opts.model.as_deref(), Some("test-model"));
-        assert_eq!(opts.api_key.as_deref(), Some("sk-test"));
-        assert_eq!(opts.cache, Some(true));
-        assert_eq!(opts.skills.as_deref(), Some([test_skill()].as_slice()));
-    }
-
     /// The one-shot drives the whole turn through an `AgentSession`: the SDK's
     /// `Display` events reach the boxed writer (streamed text, tool block, tool
     /// result) and a successful turn exits 0.
@@ -856,9 +813,12 @@ mod tests {
     }
 
     /// ADR-0009 D5: the one-shot never leaves a session log behind, even though
-    /// the same SDK path persists by default.
+    /// the same SDK path persists by default. The injected create seam also
+    /// sees what the path hands the SDK, which is how the frozen startup values
+    /// are locked at the path level — the base's own test says what it
+    /// produces, this one says the one-shot passes it on.
     #[test]
-    fn one_shot_never_persists_a_session() {
+    fn one_shot_creates_a_frozen_non_persisting_session() {
         with_scratch_home("cli-oneshot-nopersist", |home, cwd| {
             let provider = FakeProvider::new(vec![vec![
                 slimcode_ai::Delta::Text("hi".to_string()),
@@ -870,7 +830,7 @@ mod tests {
                 cwd,
                 home,
                 test_config(),
-                &[],
+                &[test_skill()],
                 Box::new(buf.clone()),
                 move |opts| {
                     assert!(
@@ -878,9 +838,27 @@ mod tests {
                         "the one-shot must create a non-persisting session"
                     );
                     assert_eq!(
+                        opts.cwd.as_deref(),
+                        Some(cwd),
+                        "the one-shot must bind the session to its cwd"
+                    );
+                    assert_eq!(
                         opts.home.as_deref(),
                         Some(home),
                         "the one-shot must pin the resolved home"
+                    );
+                    assert_eq!(
+                        opts.model.as_deref(),
+                        Some("test-model"),
+                        "the frozen model must reach session creation"
+                    );
+                    assert_eq!(opts.base_url.as_deref(), Some("https://example.invalid/v1"));
+                    assert_eq!(opts.api_key.as_deref(), Some("sk-test"));
+                    assert_eq!(opts.cache, Some(true));
+                    assert_eq!(
+                        opts.skills.as_deref(),
+                        Some([test_skill()].as_slice()),
+                        "the skills snapshot must reach session creation"
                     );
                     create_agent_session(opts.with_provider(Box::new(provider)))
                 },
