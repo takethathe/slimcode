@@ -49,9 +49,10 @@ pub use slimcode_ai::BailianProvider;
 pub use slimcode_core::agent::ToolSpec;
 pub use slimcode_core::agent::{
     AbortReason, AfterChat, AfterChatHook, AfterTool, AfterToolHook, AfterTurn, AfterTurnHook,
-    CancelToken, Delta, Extensions, FinishReason, GateHook, HookAction, PhaseHooks, PostIteration,
-    PreChat, PreTool, PreToolHook, PreTurn, Provider, ProviderConfig, RunConfig, RunSpec, RunState,
-    SpanRecorder, StopReason, TokenUsage, Tool, ToolDecision, ToolHookAction, Tracer,
+    CancelToken, Delta, Extensions, FinishReason, GateHook, HookAction, INJECT_QUEUE_CAPACITY,
+    InjectQueue, PhaseHooks, PostIteration, PreChat, PreTool, PreToolHook, PreTurn, Provider,
+    ProviderConfig, RunConfig, RunSpec, RunState, SpanRecorder, StopReason, TokenUsage, Tool,
+    ToolDecision, ToolHookAction, Tracer, drain_injections_pre_chat,
 };
 pub use slimcode_core::session::{AgentMessage, Message, MessageStopReason, Role, Session};
 

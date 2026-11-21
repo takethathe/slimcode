@@ -32,8 +32,8 @@ pub use crate::session::{AgentMessage, Message, Role, ToolCall};
 use serde::Serialize;
 use serde_json::Value;
 use std::any::{Any, TypeId};
-use std::collections::{BTreeMap, HashMap};
-use std::sync::Arc;
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 // The LLM seam types are owned by `slimcode-ai` (ADR-0011 D1) and re-exported
@@ -492,6 +492,97 @@ pub struct PhaseHooks<'a> {
     pub after_tool: Vec<AfterTool<'a>>,
     pub post_iteration: Vec<PostIteration<'a>>,
     pub after_turn: Vec<AfterTurn<'a>>,
+}
+
+/// Default capacity of a pending-injection queue (ticket 19). The queue is
+/// bounded so a host that floods a session with injections gets an explicit
+/// error instead of silently dropping messages or growing without limit.
+pub const INJECT_QUEUE_CAPACITY: usize = 64;
+
+/// A bounded FIFO queue of external messages waiting to enter a run at its
+/// next iteration boundary (ticket 19). Cloned handles share the same buffer:
+/// `push` may be called from any thread (it never touches the session lock)
+/// and the `pre_chat` drain hook consumes whatever has accumulated.
+#[derive(Clone, Debug)]
+pub struct InjectQueue {
+    inner: Arc<Mutex<VecDeque<String>>>,
+    capacity: usize,
+}
+
+impl Default for InjectQueue {
+    fn default() -> Self {
+        Self::with_capacity(INJECT_QUEUE_CAPACITY)
+    }
+}
+
+impl InjectQueue {
+    /// A queue with the default bounded capacity.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// A queue with an explicit capacity. A capacity of zero rejects every
+    /// push; the queue itself still drains cleanly.
+    pub fn with_capacity(capacity: usize) -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(VecDeque::new())),
+            capacity,
+        }
+    }
+
+    /// Append `text` to the back of the queue. Returns an error when the queue
+    /// is full — nothing is dropped silently.
+    pub fn push(&self, text: impl Into<String>) -> Result<(), String> {
+        let mut queue = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if queue.len() >= self.capacity {
+            return Err(format!(
+                "injection queue is full (capacity {})",
+                self.capacity
+            ));
+        }
+        queue.push_back(text.into());
+        Ok(())
+    }
+
+    /// Remove and return every queued message in push order. An empty queue
+    /// returns an empty vector immediately (it never blocks on a producer).
+    pub fn drain(&self) -> Vec<String> {
+        let mut queue = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        queue.drain(..).collect()
+    }
+
+    /// Discard every queued message (used when a session is disposed with a
+    /// non-empty queue, so the entries are released without a dedicated
+    /// drain thread).
+    pub fn clear(&self) {
+        self.drain();
+    }
+
+    /// How many messages are currently queued.
+    pub fn len(&self) -> usize {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).len()
+    }
+
+    /// Whether no messages are currently queued.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+/// Build a `pre_chat` hook that drains an [`InjectQueue`] into the run history
+/// as plain user messages (ticket 19). Because `pre_chat` runs before every
+/// provider request — including the first — a message pushed while a turn is
+/// in flight enters the next iteration through `convert`, and one pushed
+/// before the turn enters the first iteration. These entries do not emit an
+/// `AgentEvent::Message`, so they are not auto-recorded in the session log
+/// (host-owned bookkeeping; left for a later slice).
+pub fn drain_injections_pre_chat(queue: InjectQueue) -> PreChat<'static> {
+    PreChat(Box::new(move |_spec: &RunSpec, state: &mut RunState| {
+        for text in queue.drain() {
+            state.messages.push(AgentMessage::text(Role::User, text));
+        }
+        Ok(HookAction::Continue)
+    }))
 }
 
 /// How a dispatched Tool batch ended, from [`AgentRunner::execute_tools`]:

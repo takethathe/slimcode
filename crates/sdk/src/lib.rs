@@ -43,7 +43,8 @@ use slimcode_app::session::{SessionStore, infer_title, new_session_id, now_rfc33
 use slimcode_app::skills::SkillStore;
 use slimcode_app::tools;
 use slimcode_app::{
-    BailianProvider, CancelToken, MessageStopReason, ProviderConfig, Role, RunConfig, Session,
+    BailianProvider, CancelToken, InjectQueue, MessageStopReason, Preset, ProviderConfig, Role,
+    RunConfig, Session, drain_injections_pre_chat,
 };
 
 /// Re-exports of the `slimcode-app` types this crate's public API names
@@ -279,6 +280,11 @@ pub struct AgentSession {
     /// lock. `prompt` resets it at turn start (take) and hands clones into
     /// the runner / provider.
     cancel: CancelToken,
+    /// The bounded pending-injection queue, deliberately outside [`Inner`] so
+    /// `inject` — like `abort` — is callable from any thread without waiting
+    /// on the turn's take/put lock. Cloned into a `pre_chat` drain hook on each
+    /// turn, so items pushed mid-turn land at the next iteration boundary.
+    inject_queue: InjectQueue,
     listeners: Arc<Mutex<Vec<Listener>>>,
     /// Publisher handle onto the session's bounded event bus (ticket 06): every
     /// [`Self::emit`] sends here and a dedicated dispatcher thread delivers to
@@ -444,6 +450,7 @@ pub fn create_agent_session(options: AgentSessionOptions) -> Result<AgentSession
             disposed: false,
         })),
         cancel: session_cancel,
+        inject_queue: InjectQueue::new(),
         listeners,
         bus_tx,
         next_listener_id: AtomicUsize::new(0),
@@ -635,15 +642,18 @@ impl AgentSession {
         // provider for the turn, so it lives in its own scope and hands the
         // provider back before the outcome is assembled.
         let result = {
-            let mut engine = engine::Engine::code(
-                &mut provider,
-                &tools,
-                &self.config,
-                &self.skills,
-                &self.cwd,
-                history_for_skill_dedup,
-            )
-            .with_run_config(cfg);
+            // The code preset and the pending-injection drain ride the same
+            // public Engine seam: assemble the code default hooks, append a
+            // `pre_chat` hook that drains the queue into history, and run the
+            // merged bundle as a `Preset::Custom` (no privileged internals).
+            let mut phases =
+                preset::code_phase_hooks(&self.skills, &self.cwd, history_for_skill_dedup);
+            phases
+                .pre_chat
+                .push(drain_injections_pre_chat(self.inject_queue.clone()));
+            let mut engine = engine::Engine::new(&mut provider, &tools, &self.config)
+                .with_preset(Preset::Custom(phases))
+                .with_run_config(cfg);
             engine.run_turn(
                 context,
                 &cancel,
@@ -837,6 +847,17 @@ impl AgentSession {
         self.cancel.cancel();
     }
 
+    /// Queue external text for injection at the next iteration boundary
+    /// (ticket 19). Like [`Self::abort`], this only touches a shared handle
+    /// outside [`Inner`], so it may be called from any thread while a turn is
+    /// running without waiting on the session lock. The current provider call
+    /// is unaffected: the text enters history at the next `pre_chat`, as a
+    /// plain user message. Returns an error when the bounded queue is full —
+    /// no message is ever dropped silently.
+    pub fn inject(&self, text: impl Into<String>) -> Result<(), String> {
+        self.inject_queue.push(text)
+    }
+
     /// Dispose the session: reject every later `prompt`, cancel an in-flight
     /// turn, and drop all subscribers.
     ///
@@ -856,6 +877,9 @@ impl AgentSession {
             .unwrap_or_else(|e| e.into_inner())
             .disposed = true;
         self.cancel.cancel();
+        // Release any not-yet-delivered injections: no drain thread owns them,
+        // so clearing here keeps disposal from retaining host text.
+        self.inject_queue.clear();
         // Stop the dispatcher. Clearing the subscribers above already silences
         // every later delivery; this additionally retires the thread so a
         // disposed-but-not-yet-dropped session (the FFI keeps its handle) does
