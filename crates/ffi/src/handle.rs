@@ -1,12 +1,19 @@
 //! The opaque session handle and its process-global registry (spec D4).
 //!
-//! A handle is the data pointer of an `Arc<SessionHandle>` stored in a
-//! process-global `Mutex<HashMap<usize, Arc<SessionHandle>>>`, keyed by that
-//! pointer and handed to C as `void*`. Lookup **clones the `Arc` out of the
-//! registry** before the caller uses it, so a concurrent `dispose` — which
-//! removes the entry and drops the registry's own reference — can never free
-//! memory a call is still using. The pointer is therefore invalid for *later*
-//! calls and safe for in-flight ones.
+//! A handle is a **token**, not an address: the registry is a
+//! process-global `Mutex<HashMap<usize, Arc<SessionHandle>>>` keyed by a
+//! monotonically increasing id, and that id is handed to C as `void*` (opaque,
+//! never dereferenced). Lookup **clones the `Arc` out of the registry** before
+//! the caller uses it, so a concurrent `dispose` — which removes the entry and
+//! drops the registry's own reference — can never free memory a call is still
+//! using. The token is therefore invalid for *later* calls and safe for
+//! in-flight ones.
+//!
+//! Ids are never reused. Keying by the `Arc`'s data pointer instead (as ticket
+//! 01 did) let a disposed handle's address be handed to the next `Arc`, so a
+//! host's stale pointer silently resolved to a *different* live session — the
+//! header promises later calls on a disposed pointer fail, so that was a
+//! correctness bug, not just a bookkeeping one.
 //!
 //! Ticket 02 owns the per-handle event queue (mutex + condvar) on
 //! [`SessionHandle`] and drains it from `slimcode_session_next_event`; ticket
@@ -17,7 +24,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -176,22 +183,28 @@ impl EventQueue {
     }
 }
 
-/// The registry of every live handle, keyed by its `Arc` data pointer.
+/// The registry of every live handle, keyed by its token.
 fn registry() -> &'static Mutex<HashMap<usize, Arc<SessionHandle>>> {
     static REGISTRY: OnceLock<Mutex<HashMap<usize, Arc<SessionHandle>>>> = OnceLock::new();
     REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-/// The registry key of `handle`: its `Arc` data pointer, stable for as long as
-/// the registry holds a reference to it.
-fn key_of(handle: &Arc<SessionHandle>) -> usize {
-    Arc::as_ptr(handle) as usize
+/// The next handle token. Monotonic and never reused, so a stale pointer keeps
+/// missing the registry after its handle was disposed.
+///
+/// Starts above the range a caller reaches for when it needs a pointer that is
+/// definitely not a handle: `ptr::dangling_mut::<c_void>()` is `1`, NULL is `0`,
+/// and small integers are the other obvious guesses.
+fn next_token() -> usize {
+    const TOKEN_BASE: usize = 1 << 44;
+    static NEXT: AtomicUsize = AtomicUsize::new(TOKEN_BASE);
+    NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
 /// Register `session` and return its opaque pointer (never NULL).
 pub fn insert(session: AgentSession) -> *mut c_void {
     let handle = Arc::new(SessionHandle::new(session));
-    let key = key_of(&handle);
+    let key = next_token();
     // The one-time listener (spec D2): every `SdkEvent` is encoded and pushed
     // to this handle's queue, in subscription order, synchronously on the
     // turn's thread. The closure holds the queue (not the handle), and
@@ -212,7 +225,7 @@ pub fn insert(session: AgentSession) -> *mut c_void {
             Err(e) => error::set(format!("event was not encodable and got dropped: {e}")),
         });
     lock().insert(key, Arc::clone(&handle));
-    key as *mut c_void
+    std::ptr::with_exposed_provenance_mut::<c_void>(key)
 }
 
 /// Clone the live handle for `pointer`; `None` for NULL, unknown or already

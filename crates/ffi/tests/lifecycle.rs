@@ -322,6 +322,36 @@ fn dispose_wakes_a_pump_blocked_forever_and_invalidates_the_handle() {
     assert_eq!(common::last_error(), before, "a second dispose is a no-op");
 }
 
+/// A disposed pointer must fail *forever*: the header promises that later calls
+/// on it fail, and a host is allowed to keep one around. Keying the registry by
+/// `Arc` address broke that promise — a later `create` could land on a freed
+/// address, so a stale pointer silently resolved to a *different* live session
+/// and its accessors returned that session's state instead of `NULL`.
+#[test]
+fn a_stale_pointer_never_aliases_a_later_handle() {
+    let (home, cwd) = common::scratch("stale-pointer");
+    let options = common::options(&home, &cwd).to_json();
+
+    let mut stale = Vec::new();
+    for _ in 0..64 {
+        let handle = common::create_ok(&options);
+        common::dispose(handle);
+        stale.push(handle);
+
+        // A live handle exists while the stale ones are probed: the freed
+        // allocation is exactly what the next `Arc` would reuse.
+        let live = common::create_ok(&options);
+        for pointer in &stale {
+            assert_eq!(
+                common::usage_json(*pointer),
+                None,
+                "a disposed pointer resolved to a live handle"
+            );
+        }
+        common::dispose(live);
+    }
+}
+
 /// `dispose` while a turn is genuinely in flight cancels that turn: `prompt`
 /// returns `1` (Cancelled — not an error, `last_error` stays empty on the
 /// prompt thread), the pump blocked in `next_event` wakes with `NULL` and an
