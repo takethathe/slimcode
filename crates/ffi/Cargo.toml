@@ -10,6 +10,10 @@ description = "Plain C ABI (cdylib + rlib) over slimcode-sdk, for non-Rust hosts
 # `cdylib` is the shipped artifact; `rlib` is what the integration tests link
 # against (a cdylib alone makes `use slimcode_ffi::…` unresolvable, E0433).
 crate-type = ["cdylib", "rlib"]
+# Rustdoc compiles and executes one fresh doctest binary per lib target on every
+# `cargo test` run, and no crate here carries a runnable doc example (prose and
+# snippets live in `docs/`). Opting out keeps the test loop fast.
+doctest = false
 
 [dependencies]
 slimcode-sdk.workspace = true

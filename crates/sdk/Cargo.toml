@@ -6,6 +6,12 @@ license.workspace = true
 publish = false
 description = "Programmatic, session-centric access to slimcode's agent loop"
 
+[lib]
+# Rustdoc compiles and executes one fresh doctest binary per lib target on every
+# `cargo test` run, and no crate here carries a runnable doc example (prose and
+# snippets live in `docs/`). Opting out keeps the test loop fast.
+doctest = false
+
 [dependencies]
 slimcode-app.workspace = true
 # Runtime-agnostic async facade (ADR-0031 D3, engine ticket 07): `Stream` /

@@ -5,6 +5,12 @@ edition.workspace = true
 license.workspace = true
 publish = false
 
+[lib]
+# Rustdoc compiles and executes one fresh doctest binary per lib target on every
+# `cargo test` run, and no crate here carries a runnable doc example (prose and
+# snippets live in `docs/`). Opting out keeps the test loop fast.
+doctest = false
+
 [dependencies]
 slimcode-ai.workspace = true
 serde = { version = "1", features = ["derive"] }
