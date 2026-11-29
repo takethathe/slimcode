@@ -7,6 +7,9 @@ version = "0.1.0"
 edition = "2024"
 license = "MIT"
 
+[profile.test]
+debug = "line-tables-only"
+
 [workspace.dependencies]
 slimcode-ai = { path = "crates/ai" }
 slimcode-core = { path = "crates/core" }

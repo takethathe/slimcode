@@ -20,7 +20,9 @@ cargo test
 
 集成测试每个 crate 只有一个二进制：`tests/*.rs` 用 `#[path]` 挂成 `tests/integration.rs` 的模块（各 crate 的 `[package]` 里 `autotests = false` + 单个 `[[test]]`）。每链接一个测试二进制就要付一次首执行准入校验（见下节），文件一多这项开销就反压过测试本身；`common` 随之只有一个实例，它里面的 `ENV_LOCK` 才是真正的进程级锁。**新增测试文件必须登记进该 crate 的 `tests/integration.rs`**，不登记就不会跑。
 
-**排障：测试慢在每个二进制的首执行。** 症状是 libtest 自报 `finished in 0.0x s`、进程墙上时间却是几十秒，而同一个二进制第二次运行只要 `0.02s`。原因是 macOS 会对**新链接出的**可执行文件做一次首执行准入校验（`syspolicyd` → `XprotectService` + 证书吊销查询）。若 `dig +short ocsp.apple.com` 解析到非 Apple 网段（被 DNS 劫持到 CDN 是常见情况），每次校验都会挂到网络超时才放行，30–100 秒一个，一次全量测试就是几十分钟。换 DNS 或让这些域名快速失败即可。此时 `cargo test` 的耗时与测试代码无关，别去优化测试。
+**测试构建默认使用 `debug = "line-tables-only"`。** 保留文件、行号和堆栈定位，去掉完整变量调试信息；本机独立冷编译基准从 24.0–24.6s 降至 20.0s，12 个测试二进制从约 133.5MB 降至 128.5MB，收益随机器和缓存变化。需要检查局部变量时用 `CARGO_PROFILE_TEST_DEBUG=2 cargo test` 临时覆盖。
+
+**排障：测试慢在新二进制的首执行。** 症状是 libtest 自报 `finished in 0.0x s`、进程墙上时间却是几十秒，而同一个二进制第二次运行只要 `0.02s`。原因是 macOS 会对**新链接出的**可执行文件做一次首执行准入校验（`syspolicyd` → `XprotectService` + 证书吊销查询）。若校验服务队列或网络异常，单次校验可能拖延几十秒。不要同时运行多个 Cargo 构建/测试，它们会争用 target 锁并放大扫描排队；先重跑确认是否仅为首次校验。若持续复现，再检查 `dig +short ocsp.apple.com` 是否解析到非 Apple 网段、网络是否让该域名快速失败，不要为此关闭 Gatekeeper 或 XProtect。
 
 ## 格式化与静态检查
 
