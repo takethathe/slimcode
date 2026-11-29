@@ -8,8 +8,7 @@
 //! persisted-log replay equivalence, provider-error and cancel closing
 //! messages, multi-turn history continuity, and the empty-prompt rejection.
 
-mod common;
-use common::*;
+use crate::common::*;
 
 use std::sync::{Arc, Mutex};
 

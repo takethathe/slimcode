@@ -20,8 +20,7 @@
 //! already pins for the bus; here it is re-checked across the async boundary to
 //! prove the facade preserves it.
 
-mod common;
-use common::*;
+use crate::common::*;
 
 use std::sync::{Arc, Mutex};
 

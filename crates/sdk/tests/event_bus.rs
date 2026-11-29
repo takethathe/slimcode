@@ -14,8 +14,7 @@
 //! Delivery-order equality itself is pinned by `equivalence_baseline` (spec
 //! item 13), which these tests deliberately do not duplicate.
 
-mod common;
-use common::*;
+use crate::common::*;
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};

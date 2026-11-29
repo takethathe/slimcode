@@ -22,7 +22,7 @@
 //! cannot be told apart from a typed prompt. The assertions below therefore
 //! check position and delivery, never a marker that does not exist.
 
-mod common;
+use crate::common;
 
 use std::ffi::c_void;
 use std::ptr;
@@ -32,7 +32,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
-use common::{Gate, MockServer, Reply, SSE_DONE};
+use crate::common::{Gate, MockServer, Reply, SSE_DONE};
 
 /// The SDK's per-queue bound (`USER_MESSAGE_QUEUE_CAPACITY`). `slimcode-ffi`
 /// may depend on the SDK only — not on `core`, which owns the constant — so the

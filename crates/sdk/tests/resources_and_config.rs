@@ -7,8 +7,7 @@
 //! `FakeProvider` injected via `AgentSessionOptions.provider` — the SDK never
 //! exposes a test-only entry point.
 
-mod common;
-use common::*;
+use crate::common::*;
 
 use std::fs;
 use std::path::Path;

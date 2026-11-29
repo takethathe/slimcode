@@ -9,7 +9,7 @@
 //! The assertions stay on the two pre-agreed seams: the C ABI functions and
 //! the mock SSE endpoint.
 
-mod common;
+use crate::common;
 
 use std::ffi::c_void;
 use std::ptr;
@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
-use common::{MockServer, Reply, SSE_DONE};
+use crate::common::{MockServer, Reply, SSE_DONE};
 
 /// `estimate_message_tokens` is `ceil(chars / 4)` and the retained budget is
 /// 8% of the 200 000-token window = 16 000 estimated tokens, so a history must

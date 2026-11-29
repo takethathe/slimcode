@@ -6,8 +6,7 @@
 //! child is gone (the turn ends `Cancelled` promptly, and the recorded pid no
 //! longer names a live process).
 
-mod common;
-use common::*;
+use crate::common::*;
 
 use std::fs;
 use std::path::Path;

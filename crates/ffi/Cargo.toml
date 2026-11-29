@@ -6,6 +6,15 @@ license.workspace = true
 publish = false
 description = "Plain C ABI (cdylib + rlib) over slimcode-sdk, for non-Rust hosts"
 
+# The integration tests are modules of one `integration` target (see
+# tests/integration.rs): one freshly linked binary per crate instead of one per
+# file keeps the test loop fast. New test files must be registered there.
+autotests = false
+
+[[test]]
+name = "integration"
+path = "tests/integration.rs"
+
 [lib]
 # `cdylib` is the shipped artifact; `rlib` is what the integration tests link
 # against (a cdylib alone makes `use slimcode_ffi::…` unresolvable, E0433).

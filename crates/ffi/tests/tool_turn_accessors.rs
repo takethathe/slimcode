@@ -5,14 +5,14 @@
 //! request — and between turns the host can read the session back through
 //! `usage_json` / `messages_json` / `session_id` / `title`.
 
-mod common;
+use crate::common;
 
 use std::ffi::c_void;
 use std::ptr;
 
 use serde_json::{Value, json};
 
-use common::{MockServer, Reply, SSE_DONE};
+use crate::common::{MockServer, Reply, SSE_DONE};
 
 /// A one-turn text script (`text` then a normal stop), for the accessor tests
 /// that do not care about the request shape.

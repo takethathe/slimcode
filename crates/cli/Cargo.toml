@@ -5,6 +5,15 @@ edition.workspace = true
 license.workspace = true
 publish = false
 
+# The integration tests are modules of one `integration` target (see
+# tests/integration.rs): one freshly linked binary per crate instead of one per
+# file keeps the test loop fast. New test files must be registered there.
+autotests = false
+
+[[test]]
+name = "integration"
+path = "tests/integration.rs"
+
 [[bin]]
 name = "slimcode"
 path = "src/main.rs"

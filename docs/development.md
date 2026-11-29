@@ -18,6 +18,8 @@ cargo test
 
 `cargo test` 不跑 doctest：7 个 crate 的 `[lib]` 都设了 `doctest = false`。这些 crate 没有可运行的文档示例（说明与示例在 `docs/` 里），而 rustdoc 每次运行都要为每个 lib 目标重新编译并执行一个新的 doctest 二进制；需要时仍可显式跑 `cargo test --doc`。
 
+集成测试每个 crate 只有一个二进制：`tests/*.rs` 用 `#[path]` 挂成 `tests/integration.rs` 的模块（各 crate 的 `[package]` 里 `autotests = false` + 单个 `[[test]]`）。每链接一个测试二进制就要付一次首执行准入校验（见下节），文件一多这项开销就反压过测试本身；`common` 随之只有一个实例，它里面的 `ENV_LOCK` 才是真正的进程级锁。**新增测试文件必须登记进该 crate 的 `tests/integration.rs`**，不登记就不会跑。
+
 **排障：测试慢在每个二进制的首执行。** 症状是 libtest 自报 `finished in 0.0x s`、进程墙上时间却是几十秒，而同一个二进制第二次运行只要 `0.02s`。原因是 macOS 会对**新链接出的**可执行文件做一次首执行准入校验（`syspolicyd` → `XprotectService` + 证书吊销查询）。若 `dig +short ocsp.apple.com` 解析到非 Apple 网段（被 DNS 劫持到 CDN 是常见情况），每次校验都会挂到网络超时才放行，30–100 秒一个，一次全量测试就是几十分钟。换 DNS 或让这些域名快速失败即可。此时 `cargo test` 的耗时与测试代码无关，别去优化测试。
 
 ## 格式化与静态检查

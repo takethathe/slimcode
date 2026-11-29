@@ -3,7 +3,7 @@
 //! turn. Tool turns and the accessors live in `tool_turn_accessors.rs`; the
 //! lifecycle (abort / dispose wake-up) in `lifecycle.rs`.
 
-mod common;
+use crate::common;
 
 use std::ffi::{c_char, c_void};
 use std::ptr;
@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 use serde_json::json;
 use slimcode_ffi::abi::events as events_abi;
 
-use common::{MockServer, Reply, SSE_DONE};
+use crate::common::{MockServer, Reply, SSE_DONE};
 
 /// One turn of the real event order, pinned: the user `message` (the prompt
 /// enters history before the model is called), `turn`, the streamed

@@ -16,8 +16,7 @@
 //! remaining bytes / event strings are deterministic across runs and across
 //! the migration.
 
-mod common;
-use common::*;
+use crate::common::*;
 
 use std::path::Path;
 use std::sync::{Arc, Mutex};

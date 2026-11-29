@@ -8,7 +8,7 @@
 //! provider; the provider records the exact message list handed to every `chat`
 //! call so the assertions read as "what the model saw on call N".
 
-mod common;
+use crate::common;
 
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -17,7 +17,7 @@ use slimcode_app::{
 };
 use slimcode_sdk::{AgentSession, SdkEvent};
 
-use common::{
+use crate::common::{
     Recorder, done_stop, done_tools, make_session, probe_tool, store_for, tc_args, tc_start,
     test_env, text,
 };

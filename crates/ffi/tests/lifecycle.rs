@@ -13,7 +13,7 @@
 //! the handle. All waits are bounded: a host-driven cancel that never lands
 //! must fail the test, not hang the suite.
 
-mod common;
+use crate::common;
 
 use std::ffi::c_void;
 use std::ptr;
@@ -23,7 +23,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
-use common::{Gate, MockServer, Reply, SSE_DONE};
+use crate::common::{Gate, MockServer, Reply, SSE_DONE};
 
 /// A one-turn text script (`text` then a normal stop), for the tests that only
 /// need the turn to complete.

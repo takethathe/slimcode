@@ -1,0 +1,58 @@
+//! One integration-test binary for the whole crate.
+//!
+//! `cargo test` links one executable per file under `tests/`, and each freshly
+//! linked executable pays a first-exec assessment on macOS before it may run.
+//! Registering the files as modules of this single `integration` target keeps
+//! one binary (and one assessment, one link) per crate.
+//!
+//! Add a new file here as `#[path = "<file>.rs"] mod <name>;` — the crate sets
+//! `autotests = false`, so a file that is not listed never runs.
+//!
+//! `common` is declared here, once, so the `ENV_LOCK` inside it is a single
+//! process-wide lock: with the files as separate binaries it only ever guarded
+//! one binary, and the module ended up copied into each.
+
+#[path = "common/mod.rs"]
+mod common;
+
+#[path = "async_facade.rs"]
+mod async_facade;
+
+#[path = "auto_compaction.rs"]
+mod auto_compaction;
+
+#[path = "cancellable_default_tools.rs"]
+mod cancellable_default_tools;
+
+#[path = "equivalence_baseline.rs"]
+mod equivalence_baseline;
+
+#[path = "event_bus.rs"]
+mod event_bus;
+
+#[path = "follow_up.rs"]
+mod follow_up;
+
+#[path = "in_memory_session.rs"]
+mod in_memory_session;
+
+#[path = "pending_lifecycle.rs"]
+mod pending_lifecycle;
+
+#[path = "persistent_session.rs"]
+mod persistent_session;
+
+#[path = "resources_and_config.rs"]
+mod resources_and_config;
+
+#[path = "session_lifecycle.rs"]
+mod session_lifecycle;
+
+#[path = "session_resume.rs"]
+mod session_resume;
+
+#[path = "steering.rs"]
+mod steering;
+
+#[path = "with_home.rs"]
+mod with_home;

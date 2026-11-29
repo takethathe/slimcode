@@ -20,14 +20,14 @@
 //! request body carries the replayed history, which only a real load can
 //! produce.
 
-mod common;
+use crate::common;
 
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
-use common::{MockServer, Options, Reply, SSE_DONE};
+use crate::common::{MockServer, Options, Reply, SSE_DONE};
 
 /// The hermetic mock-endpoint options **without** a `persist` key: the FFI's
 /// own default (`true`) must be what makes the log appear, exactly like a host

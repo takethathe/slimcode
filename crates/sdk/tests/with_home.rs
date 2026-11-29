@@ -5,8 +5,7 @@
 //! test). Driven through the public `AgentSession` API only, per the spec's
 //! Testing Decisions.
 
-mod common;
-use common::*;
+use crate::common::*;
 
 use std::fs;
 use std::path::Path;

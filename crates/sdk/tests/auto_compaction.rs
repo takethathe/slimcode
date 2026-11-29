@@ -12,8 +12,7 @@
 //! turn never compacting, and the summary request's token cost landing in
 //! `session.usage`.
 
-mod common;
-use common::*;
+use crate::common::*;
 
 use std::path::Path;
 use std::sync::{Arc, Mutex};

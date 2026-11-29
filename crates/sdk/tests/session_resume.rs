@@ -6,8 +6,7 @@
 //! loudly — driven through the public `AgentSession` API only (spec Testing
 //! Decisions).
 
-mod common;
-use common::*;
+use crate::common::*;
 
 use std::path::Path;
 

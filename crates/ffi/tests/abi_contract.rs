@@ -4,7 +4,7 @@
 //! tickets' test files (`turn_stream.rs`, `tool_turn_accessors.rs`,
 //! `lifecycle.rs`, `persistence.rs`, `compact_now.rs`).
 
-mod common;
+use crate::common;
 
 use std::ffi::{CStr, c_void};
 use std::fs;

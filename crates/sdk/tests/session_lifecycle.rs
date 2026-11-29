@@ -7,8 +7,7 @@
 //! `chat` so tests can drive `abort` / `dispose` / a second `prompt` from
 //! another thread while the first turn is provably in flight.
 
-mod common;
-use common::*;
+use crate::common::*;
 
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};

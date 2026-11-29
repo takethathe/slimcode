@@ -8,8 +8,7 @@
 //! mode, in-memory messages / usage / title accumulation across turns, and
 //! the shared session-id scheme (ticket 01).
 
-mod common;
-use common::*;
+use crate::common::*;
 
 use std::fs;
 use std::path::{Path, PathBuf};

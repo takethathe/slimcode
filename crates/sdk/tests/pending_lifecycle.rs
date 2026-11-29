@@ -7,8 +7,6 @@
 //! provider; the provider records the exact message list handed to every
 //! `chat` call, so an assertion reads as "what the model saw on call N".
 
-mod common;
-
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -18,7 +16,7 @@ use slimcode_app::{
 };
 use slimcode_sdk::AgentSession;
 
-use common::{
+use crate::common::{
     FakeProvider, done_stop, done_tools, make_session, probe_tool, tc_args, tc_start, test_env,
     text, wait_until,
 };
