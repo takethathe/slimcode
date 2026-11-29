@@ -8,11 +8,14 @@ import {
   type Block,
 } from "./transcript";
 import { addUsage, EMPTY_USAGE } from "./usage";
+import { EMPTY_PENDING, restoreDraft } from "./queue";
 import type {
   CompletionItem,
   ContextInfo,
+  GuiQueueEvent,
   GuiSettings,
   GuiWireEvent,
+  PendingMessages,
   SessionInfo,
   TodoProjection,
   TokenUsage,
@@ -61,6 +64,14 @@ export default function App() {
   const [helpItems, setHelpItems] = useState<CompletionItem[]>([]);
   const [settings, setSettings] = useState<GuiSettings | null>(null);
   const [error, setError] = useState<string | null>(null);
+  // The composer buffer. It lives here — not in InputBox — so the queue paths
+  // (withdraw, stop) can refill it with text that was queued and never
+  // delivered (ADR-0033 D5), and so a rejected submit keeps it.
+  const [draft, setDraft] = useState("");
+  // Text queued through `steer` / `follow_up` and not yet delivered: the host
+  // owns the list (no SDK peek API) and publishes the whole of it on the queue
+  // channel.
+  const [pending, setPending] = useState<PendingMessages>(EMPTY_PENDING);
 
   // The Card view (spec .scratch/gui-cards, ADR-0030): its panel state comes
   // from the host's one-time Card subscription, batched per animation frame
@@ -309,6 +320,28 @@ export default function App() {
     };
   }, [queueCardEvent]);
 
+  // Subscribe to the queue channel once (ticket 05): the resolved value is the
+  // current pending list, so a reloaded window restores it, and every later
+  // change (a queue, a withdrawal, a delivery) replaces it wholesale. One
+  // low-volume setState per change; no rAF batch is needed here.
+  useEffect(() => {
+    let active = true;
+    void (async () => {
+      try {
+        const snapshot = await api.subscribeQueue((event: GuiQueueEvent) => {
+          if (!active) return;
+          setPending({ steering: event.steering, follow_up: event.follow_up });
+        });
+        if (active) setPending(snapshot);
+      } catch (e) {
+        if (active) setError(errorMessage(e));
+      }
+    })();
+    return () => {
+      active = false;
+    };
+  }, []);
+
   // On mount: load the launch session (fresh empty) + the session list.
   useEffect(() => {
     void (async () => {
@@ -322,20 +355,62 @@ export default function App() {
     })();
   }, [refreshSnapshot, refreshSessions]);
 
+  // Submit routing (ADR-0033 D3, ticket 05): without a turn this starts one;
+  // with a turn running the same keystroke becomes a **steering message**
+  // instead of the single-flight rejection `prompt` would return.
   async function send(text: string): Promise<void> {
-    setRunning(true);
     setError(null);
+    if (running) {
+      await queue("steer", text);
+      return;
+    }
+    setRunning(true);
     try {
       await api.prompt(text, queueEvent);
+      // Accepted: the composer clears only now, so a rejected submit keeps the
+      // text where the user can fix or retry it.
+      setDraft("");
     } catch (e) {
       setRunning(false);
       setError(errorMessage(e));
     }
   }
 
+  // The running state's two queue affordances: a steering message (read before
+  // the model's next request) and a follow-up (answered once it would stop).
+  async function queue(kind: "steer" | "follow_up", text: string): Promise<void> {
+    setError(null);
+    try {
+      if (kind === "steer") await api.steer(text);
+      else await api.followUp(text);
+      setDraft("");
+    } catch (e) {
+      // A full queue names its capacity and a disposed host refuses: either way
+      // the text stays in the composer and the error is visible (ticket 05).
+      setError(errorMessage(e));
+    }
+  }
+
   async function stop(): Promise<void> {
     try {
-      await api.cancel();
+      // Aborting hands undelivered text back so nothing is silently lost: the
+      // host withdrew it from the session's queues, so no entry can fire after
+      // a stop the user asked for.
+      const withdrawn = await api.cancel();
+      setPending(EMPTY_PENDING);
+      setDraft((current) => restoreDraft(withdrawn, current));
+    } catch (e) {
+      setError(errorMessage(e));
+    }
+  }
+
+  // Withdraw the queued entries and put them back in the composer (the host's
+  // authoritative `clear_pending`: nothing withdrawn is ever delivered).
+  async function withdrawPending(): Promise<void> {
+    try {
+      const withdrawn = await api.clearPending();
+      setPending(EMPTY_PENDING);
+      setDraft((current) => restoreDraft(withdrawn, current));
     } catch (e) {
       setError(errorMessage(e));
     }
@@ -528,8 +603,13 @@ export default function App() {
         </div>
         <InputBox
           running={running}
+          text={draft}
+          onChange={setDraft}
           onSend={(t) => void send(t)}
+          onFollowUp={(t) => void queue("follow_up", t)}
           onStop={() => void stop()}
+          pending={pending}
+          onWithdraw={() => void withdrawPending()}
           disabled={busy}
           onNewSession={() => void newSession()}
           onCompact={() => void compact()}

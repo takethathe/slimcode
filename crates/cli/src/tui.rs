@@ -29,6 +29,7 @@ use slimcode_app::skills::{
     PreparedPrompt, Skill, SkillScope, SkillStore, is_builtin_command, parse_install_args,
     prepare_user_prompt,
 };
+use slimcode_core::session::Role;
 use slimcode_sdk::{AgentSession, Provider, SdkEvent, Tool, create_agent_session};
 use slimcode_tui::app::{App, Effect};
 use slimcode_tui::git::{current_branch, terminal_title};
@@ -245,6 +246,13 @@ struct Inner {
     session: Arc<AgentSession>,
     adapter: Arc<Mutex<TuiAdapter>>,
     emitter: EmitSlot,
+    /// The texts this front end queued for the running turn and has not seen
+    /// delivered yet, in queue order (steering and follow-up alike). The SDK
+    /// hands a delivered entry back as an ordinary user `SdkEvent::Message`, so
+    /// this list is what tells such a message from the turn's own prompt — the
+    /// one user message the front end already echoed itself — and lets the
+    /// listener render it as the boxed user block (ADR-0033 D6).
+    queued: Arc<Mutex<Vec<String>>>,
 }
 
 /// Open a session and the adapter its events render through.
@@ -285,20 +293,31 @@ fn open_session(
     // The slot a turn binds its sink into; the listener reads it on the
     // session's dispatcher thread.
     let emitter: EmitSlot = Arc::new(Mutex::new(None));
+    let queued: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
     // The returned unsubscribe handle is dropped on purpose: the listener
     // lives for the session's whole life, and `dispose` clears it.
     let _unsubscribe = session.subscribe({
         let adapter = Arc::clone(&adapter);
         let emitter = Arc::clone(&emitter);
+        let queued = Arc::clone(&queued);
         // A weak handle, not a clone: the listener lives inside the session's
         // listener list, so holding the session strongly here would leak it.
         let session = Arc::downgrade(&session);
-        move |event| route_event(&adapter, session.upgrade().as_deref(), &emitter, event)
+        move |event| {
+            route_event(
+                &adapter,
+                session.upgrade().as_deref(),
+                &emitter,
+                &queued,
+                event,
+            )
+        }
     });
     Ok(Inner {
         session,
         adapter,
         emitter,
+        queued,
     })
 }
 
@@ -315,6 +334,7 @@ fn route_event(
     adapter: &Arc<Mutex<TuiAdapter>>,
     session: Option<&AgentSession>,
     emitter: &EmitSlot,
+    queued: &Mutex<Vec<String>>,
     event: SdkEvent,
 ) {
     let mut emit = |item: RenderItem| emit_into(emitter, item);
@@ -322,6 +342,14 @@ fn route_event(
     match event {
         SdkEvent::Display(item) => adapter.render(&item, &mut emit),
         SdkEvent::Message { message, usage } => {
+            // A queued steering / follow-up entry entering the Message history:
+            // the front end did not echo it (it showed a queued line instead),
+            // so it renders now as the ordinary boxed user block a typed prompt
+            // gets. It carries no metadata, so a replay cannot tell the two
+            // apart either (ADR-0033 D6).
+            if *message.role() == Role::User && take_delivered(queued, &message.text_content()) {
+                emit(RenderItem::UserPrompt(message.text_content()));
+            }
             adapter.note_message(&message, usage.as_ref());
             // A Todo tool call lives in the assistant message that just
             // entered history, so this is the earliest point the panel can
@@ -341,6 +369,20 @@ fn route_event(
             // from the compacted history too.
             adapter.emit_todos(&mut emit);
         }
+    }
+}
+
+/// Take `text` out of the queued list if it is one of this front end's entries:
+/// it is being delivered now, so the transcript line it was shown as turns into
+/// the delivered user block and nothing may match it again.
+fn take_delivered(queued: &Mutex<Vec<String>>, text: &str) -> bool {
+    let mut queued = queued.lock().unwrap_or_else(|e| e.into_inner());
+    match queued.iter().position(|entry| entry == text) {
+        Some(index) => {
+            queued.remove(index);
+            true
+        }
+        None => false,
     }
 }
 
@@ -422,6 +464,37 @@ impl<'a> TuiSession<'a> {
         self.session().session_id().to_string()
     }
 
+    /// The current session's queued-entry list (see [`Inner::queued`]).
+    fn queued(&self) -> Arc<Mutex<Vec<String>>> {
+        Arc::clone(&self.inner.lock().unwrap_or_else(|e| e.into_inner()).queued)
+    }
+
+    /// Queue `text` through `queue` (the SDK's `steer` / `follow_up`) and track
+    /// it for the display.
+    ///
+    /// The entry is tracked *before* the call, so a delivery that lands while
+    /// the call is still returning already finds it and renders as the delivered
+    /// user block; a refused queue (full or disposed) is untracked again and
+    /// hands its `Err` back to the frame loop.
+    fn queue_and_track(
+        &self,
+        text: &str,
+        queue: impl FnOnce(&AgentSession, &str) -> Result<(), String>,
+    ) -> Result<(), String> {
+        let tracked = self.queued();
+        let mut tracked = tracked.lock().unwrap_or_else(|e| e.into_inner());
+        tracked.push(text.to_string());
+        match queue(&self.session(), text) {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                if let Some(index) = tracked.iter().position(|entry| entry == text) {
+                    tracked.remove(index);
+                }
+                Err(e)
+            }
+        }
+    }
+
     /// Build a replacement session: `/new` (`None`) or a load (`Some(id)`).
     fn open(&self, session_id: Option<String>) -> Result<Inner, String> {
         open_session(
@@ -436,14 +509,18 @@ impl<'a> TuiSession<'a> {
 
     /// Install a freshly built session as the current one, disposing the old
     /// one (which also drops its listener). Only the frame thread reaches this,
-    /// and only while the worker is idle — the library ignores ordinary keys
-    /// during a turn (ADR-0013 D2) — so no turn can race the swap.
+    /// and only from an idle-state effect — `/new` and a load are slash commands,
+    /// which the running keymap refuses (ADR-0013 D2) — so no turn can race the
+    /// swap.
     fn replace_session(&self, opened: Inner) {
         let old = {
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             let old = std::mem::replace(&mut inner.session, opened.session);
             inner.adapter = opened.adapter;
             inner.emitter = opened.emitter;
+            // The old queues went with the disposed session; the fresh session
+            // starts with an empty queue and an empty display list.
+            inner.queued = opened.queued;
             old
         };
         old.dispose();
@@ -559,6 +636,10 @@ impl<'a> TuiSession<'a> {
         ));
         emit(RenderItem::Notice(
             "skills: /skills lists installed skills; /skill:<name> runs one".to_string(),
+        ));
+        emit(RenderItem::Notice(
+            "while a turn runs: Enter steers it, Alt+Enter queues a follow-up, Esc aborts and hands queued text back"
+                .to_string(),
         ));
         ControlFlow::Continue
     }
@@ -808,9 +889,14 @@ impl UiHandler for TuiSession<'_> {
             // The library's picker picked a row; the CLI loads it.
             Effect::LoadSession { id } => self.load_session(&id, emit),
             Effect::Quit => ControlFlow::Quit,
-            // Both are handled inside the running loop and never reach here;
-            // the arms keep the match exhaustive.
-            Effect::QuitAfterTurn | Effect::CancelRunning => ControlFlow::Continue,
+            // The running loop's four intents are handled inside it and never
+            // reach here (the trait's `cancel` / `steer` / `follow_up` /
+            // `withdraw_pending` answer them); the arms keep the match
+            // exhaustive.
+            Effect::QuitAfterTurn
+            | Effect::CancelRunning
+            | Effect::Steer(_)
+            | Effect::FollowUp(_) => ControlFlow::Continue,
         }
     }
 
@@ -853,6 +939,34 @@ impl UiHandler for TuiSession<'_> {
         // lock, so Esc reaches an in-flight turn (and its bash child) from the
         // frame thread (ADR-0013 D2).
         self.session().abort();
+    }
+
+    fn steer(&self, text: &str) -> Result<(), String> {
+        // `steer` only touches a handle beside the session lock, so the frame
+        // thread can queue while the worker blocks in `prompt` (ADR-0033 D3).
+        // A full queue's `Err` goes back to the frame loop, which reports it and
+        // hands the text to the composer.
+        self.queue_and_track(text, |session, text| session.steer(text))
+    }
+
+    fn follow_up(&self, text: &str) -> Result<(), String> {
+        // Same seam as `steer`: the entry waits for the app layer's would-stop
+        // hook, which answers it in the same run (ADR-0033 D4).
+        self.queue_and_track(text, |session, text| session.follow_up(text))
+    }
+
+    fn withdraw_pending(&self) -> Vec<String> {
+        // Both queues are drained in one shot: nothing withdrawn is ever
+        // delivered, so the display list goes with them and the frame loop puts
+        // the text back in the composer (ADR-0033 D5).
+        let pending = self.session().clear_pending();
+        self.queued()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        let mut texts = pending.steering;
+        texts.extend(pending.follow_up);
+        texts
     }
 }
 
@@ -997,6 +1111,9 @@ mod tests {
         cancel_on_call: Option<usize>,
         /// Hold the request in flight until the test opens the gate.
         gate: Option<Gate>,
+        /// Record every request's message texts, so a test can assert what the
+        /// model saw on each call of a turn (steering / follow-up delivery).
+        recorded: Option<Arc<Mutex<Vec<Vec<String>>>>>,
     }
 
     impl FakeProvider {
@@ -1009,6 +1126,7 @@ mod tests {
                 per_call: TokenUsage::default(),
                 cancel_on_call: None,
                 gate: None,
+                recorded: None,
             }
         }
 
@@ -1023,6 +1141,7 @@ mod tests {
                 per_call: TokenUsage::default(),
                 cancel_on_call: None,
                 gate: None,
+                recorded: None,
             }
         }
 
@@ -1043,6 +1162,12 @@ mod tests {
             self.gate = Some(gate);
             self
         }
+
+        /// Record each request's message texts into `seen`.
+        fn recording(mut self, seen: Arc<Mutex<Vec<Vec<String>>>>) -> Self {
+            self.recorded = Some(seen);
+            self
+        }
     }
 
     impl Provider for FakeProvider {
@@ -1059,6 +1184,11 @@ mod tests {
             }
             if self.cancel_on_call == Some(self.calls + 1) {
                 cancel.cancel();
+            }
+            if let Some(seen) = &self.recorded {
+                seen.lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(_messages.iter().map(|m| m.text_content()).collect());
             }
             if let Some(gate) = &self.gate {
                 gate.enter();
@@ -2063,6 +2193,7 @@ mod tests {
             per_call: TokenUsage::default(),
             cancel_on_call: None,
             gate: None,
+            recorded: None,
         };
         let handler = fx.handler(provider, probe_tools());
         let id = handler.session_id();
@@ -2100,6 +2231,7 @@ mod tests {
             per_call: TokenUsage::default(),
             cancel_on_call: None,
             gate: None,
+            recorded: None,
         };
         let handler = fx.handler(provider, no_tools());
         let id = handler.session_id();
@@ -2198,6 +2330,186 @@ mod tests {
             );
             gate.open();
         });
+    }
+
+    /// The message texts each provider request of a turn saw.
+    fn seen_messages(seen: &Arc<Mutex<Vec<Vec<String>>>>) -> Vec<Vec<String>> {
+        seen.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    #[test]
+    fn steering_while_a_turn_runs_enters_the_next_request_and_the_transcript() {
+        let fx = Fixture::new("steer");
+        let gate = Gate::new();
+        let seen: Arc<Mutex<Vec<Vec<String>>>> = Arc::new(Mutex::new(Vec::new()));
+        let provider = FakeProvider::new(vec![
+            vec![
+                Delta::Text("first".to_string()),
+                Delta::Done(FinishReason::Stop),
+            ],
+            vec![
+                Delta::Text("second".to_string()),
+                Delta::Done(FinishReason::Stop),
+            ],
+        ])
+        .blocking(gate.clone())
+        .recording(Arc::clone(&seen));
+        let handler = fx.handler(provider, no_tools());
+        let (sink, items) = collector();
+
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                handler
+                    .submit(user_message("go"), &sink)
+                    .expect("turn succeeds");
+            });
+            gate.wait_entered();
+            // Enter while the turn runs: the frame loop calls `steer`.
+            handler.steer("check the tests").expect("steered");
+            gate.open();
+        });
+
+        // The steer was picked up at the would-stop boundary of the same run:
+        // request 2 sees it, request 1 never did (ADR-0033 D3).
+        let seen = seen_messages(&seen);
+        assert_eq!(seen.len(), 2, "{seen:?}");
+        assert!(
+            !seen[0].iter().any(|m| m == "check the tests"),
+            "the in-flight request was not interrupted: {seen:?}"
+        );
+        assert!(
+            seen[1].iter().any(|m| m == "check the tests"),
+            "the next request carries it: {seen:?}"
+        );
+        // The delivered entry renders as the boxed user block a typed prompt
+        // gets, because that is what it is in the Message history (D6).
+        let items = items.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        assert!(
+            items.contains(&RenderItem::UserPrompt("check the tests".to_string())),
+            "{items:?}"
+        );
+        // Delivered, so nothing is left to withdraw.
+        assert!(handler.withdraw_pending().is_empty());
+    }
+
+    #[test]
+    fn a_follow_up_while_a_turn_runs_is_answered_in_the_same_run() {
+        let fx = Fixture::new("follow-up");
+        let gate = Gate::new();
+        let seen: Arc<Mutex<Vec<Vec<String>>>> = Arc::new(Mutex::new(Vec::new()));
+        let provider = FakeProvider::new(vec![
+            vec![
+                Delta::Text("first".to_string()),
+                Delta::Done(FinishReason::Stop),
+            ],
+            vec![
+                Delta::Text("second".to_string()),
+                Delta::Done(FinishReason::Stop),
+            ],
+        ])
+        .blocking(gate.clone())
+        .recording(Arc::clone(&seen));
+        let handler = fx.handler(provider, no_tools());
+        let (sink, items) = collector();
+
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                handler
+                    .submit(user_message("go"), &sink)
+                    .expect("turn succeeds");
+            });
+            gate.wait_entered();
+            handler.follow_up("also check the tests").expect("queued");
+            gate.open();
+        });
+
+        let seen = seen_messages(&seen);
+        assert_eq!(seen.len(), 2, "{seen:?}");
+        assert!(
+            seen[1].iter().any(|m| m == "also check the tests"),
+            "{seen:?}"
+        );
+        let items = items.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        assert!(
+            items.contains(&RenderItem::UserPrompt("also check the tests".to_string())),
+            "{items:?}"
+        );
+    }
+
+    #[test]
+    fn an_aborted_turn_hands_the_queued_text_back_and_never_delivers_it() {
+        let fx = Fixture::new("withdraw");
+        let gate = Gate::new();
+        let seen: Arc<Mutex<Vec<Vec<String>>>> = Arc::new(Mutex::new(Vec::new()));
+        let provider = FakeProvider::new(vec![
+            vec![
+                Delta::Text("first".to_string()),
+                Delta::Done(FinishReason::Stop),
+            ],
+            vec![
+                Delta::Text("second".to_string()),
+                Delta::Done(FinishReason::Stop),
+            ],
+        ])
+        .blocking(gate.clone())
+        .recording(Arc::clone(&seen));
+        let handler = fx.handler(provider, no_tools());
+        let (sink, items) = collector();
+
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                handler
+                    .submit(user_message("go"), &sink)
+                    .expect("a cancelled turn is not an error");
+            });
+            gate.wait_entered();
+            handler.steer("stop editing that file").expect("steered");
+            handler.follow_up("also check the tests").expect("queued");
+            // Esc: abort, then withdraw what never reached the model.
+            handler.cancel();
+            let withdrawn = handler.withdraw_pending();
+            assert_eq!(
+                withdrawn,
+                ["stop editing that file", "also check the tests"],
+                "steering first, then follow-up"
+            );
+            gate.open();
+        });
+
+        // Nothing withdrawn is ever delivered, and the next turn's first
+        // request does not carry it either (D5).
+        let items = items.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        assert!(
+            !items.contains(&RenderItem::UserPrompt(
+                "stop editing that file".to_string()
+            )),
+            "{items:?}"
+        );
+        handler
+            .submit(user_message("again"), &discard())
+            .expect("turn succeeds");
+        let seen = seen_messages(&seen);
+        assert!(
+            seen.iter().flatten().all(|m| m != "stop editing that file"),
+            "{seen:?}"
+        );
+    }
+
+    #[test]
+    fn a_full_queue_surfaces_an_error_naming_the_capacity() {
+        let fx = Fixture::new("steer-full");
+        let handler = fx.handler(FakeProvider::new(Vec::new()), no_tools());
+        for i in 0..slimcode_core::agent::USER_MESSAGE_QUEUE_CAPACITY {
+            handler.steer(&format!("m{i}")).expect("queued");
+        }
+        // The 65th is refused with the capacity in the message, and the frame
+        // loop hands the text back to the composer instead of dropping it.
+        let err = handler.steer("overflow").expect_err("queue is full");
+        assert!(err.contains("64"), "{err}");
+        assert_eq!(
+            handler.withdraw_pending().len(),
+            slimcode_core::agent::USER_MESSAGE_QUEUE_CAPACITY
+        );
     }
 
     #[test]

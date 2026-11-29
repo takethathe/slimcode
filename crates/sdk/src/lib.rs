@@ -3,8 +3,10 @@
 //!
 //! One call [`create_agent_session`] builds a persistent [`AgentSession`];
 //! [`AgentSession::prompt`] runs a whole agent turn on the calling thread,
-//! driving the code preset through the app layer's public Engine seam
-//! ([`slimcode_app::engine::Engine`]) — no second turn loop.
+//! driving the code preset hooks plus its own steering adapters and the app
+//! layer's follow-up hook through the public Engine seam
+//! ([`slimcode_app::engine::Engine`], as `Preset::Custom`) — no second turn
+//! loop.
 //! Events are delivered to listeners in subscription order over the session's
 //! internal bounded message-bus ([`AgentSession::subscribe`]: streamed
 //! `Display` items, per-message `Message` events, and a final `TurnFinished`),
@@ -22,11 +24,19 @@
 //! Synchronous by design (spec D4): a host that needs non-blocking behavior
 //! runs `prompt` on its own thread and cancels the turn with
 //! [`AgentSession::abort`], which touches only the shared cancel token and
-//! never waits on the session lock. [`AgentSession::dispose`] rejects every
-//! later prompt, cancels an in-flight turn, and silences subscribers.
+//! never waits on the session lock; [`AgentSession::steer`] and
+//! [`AgentSession::follow_up`] queue user text for the running turn over their
+//! own shared queues, likewise without touching the session lock — a steer
+//! enters the next provider request, a follow-up only the would-stop boundary.
+//! Both queues are bounded (64 entries; a full queue is an explicit error, never
+//! a silent drop) and drain-all per boundary; [`AgentSession::clear_pending`]
+//! withdraws what is still undelivered and hands it back to the host, so text
+//! only leaves the system undelivered through an explicit withdraw or disposal.
+//! [`AgentSession::dispose`] clears both queues, rejects every later `steer` /
+//! `follow_up` / `prompt`, cancels an in-flight turn, and silences subscribers.
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, SyncSender};
 use std::sync::{Arc, Mutex};
 
@@ -43,8 +53,9 @@ use slimcode_app::session::{SessionStore, infer_title, new_session_id, now_rfc33
 use slimcode_app::skills::SkillStore;
 use slimcode_app::tools;
 use slimcode_app::{
-    BailianProvider, CancelToken, InjectQueue, MessageStopReason, Preset, ProviderConfig, Role,
-    RunConfig, Session, drain_injections_pre_chat,
+    BailianProvider, CancelToken, FollowUpQueue, MessageStopReason, Preset, ProviderConfig, Role,
+    RunConfig, Session, UserMessageQueue, drain_user_messages_before_stop,
+    drain_user_messages_pre_chat, follow_up_when_stopped,
 };
 
 /// Re-exports of the `slimcode-app` types this crate's public API names
@@ -106,6 +117,23 @@ pub type Unsubscribe = Box<dyn FnOnce() + Send + 'static>;
 /// the std mutex is not reentrant). `+ Send + Sync` keeps
 /// `Arc<dyn Fn …>` (and therefore [`AgentSession`]) `Send + Sync`.
 type Listener = (usize, Arc<dyn Fn(SdkEvent) + Send + Sync>);
+
+/// The text [`AgentSession::clear_pending`] withdrew: the undelivered entries of
+/// both queues, each in push order, so a host can refill its composer instead of
+/// retyping them (ADR-0033 D5).
+///
+/// Text demoted from steering when a turn ended — it missed both the request
+/// boundary and the would-stop boundary — is reported under `follow_up`, because
+/// that is where it now waits (ADR-0033 D7). Nothing listed here was ever
+/// delivered to the model, and nothing listed here will be.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PendingMessages {
+    /// Withdrawn **steering messages**, in push order.
+    pub steering: Vec<String>,
+    /// Withdrawn **follow-up messages**, in push order (including steering
+    /// demoted at the end of an earlier turn).
+    pub follow_up: Vec<String>,
+}
 
 /// Options for [`create_agent_session`]. Explicit fields override the four
 /// layer config resolution (overrides > env > `config.toml` > defaults);
@@ -256,8 +284,10 @@ struct Inner {
     session: Session,
     provider: Option<Box<dyn Provider + Send>>,
     tools: Vec<Tool>,
-    disposed: bool,
 }
+
+/// The error every entry point of a disposed session returns.
+const DISPOSED: &str = "session is disposed";
 
 /// A programmatic slimcode session: `prompt` one turn, `compact_now` the
 /// history on demand, subscribe to events, and read the session's messages /
@@ -269,8 +299,9 @@ struct Inner {
 /// synchronously on the calling thread in subscription order, and a
 /// panicking listener is isolated (it is skipped; the turn and the other
 /// listeners continue). A listener may call its own [`Unsubscribe`] from
-/// inside a callback. `abort` / `dispose` may be called from any thread,
-/// including while a turn is running.
+/// inside a callback. `abort` / `steer` / `dispose` may be called from any
+/// thread, including while a turn is running (`steer` / `follow_up` queue text
+/// for that turn without waiting on the session lock).
 pub struct AgentSession {
     /// Immutable session id (the shared `slimcode-<unix>-<pid>-<n>` scheme).
     id: String,
@@ -280,11 +311,26 @@ pub struct AgentSession {
     /// lock. `prompt` resets it at turn start (take) and hands clones into
     /// the runner / provider.
     cancel: CancelToken,
-    /// The bounded pending-injection queue, deliberately outside [`Inner`] so
-    /// `inject` — like `abort` — is callable from any thread without waiting
-    /// on the turn's take/put lock. Cloned into a `pre_chat` drain hook on each
-    /// turn, so items pushed mid-turn land at the next iteration boundary.
-    inject_queue: InjectQueue,
+    /// The bounded **steering** queue, deliberately outside [`Inner`] so
+    /// [`Self::steer`] — like `abort` — is callable from any thread without
+    /// waiting on the turn's take/put lock. Cloned into the turn's `pre_chat`
+    /// drain hook (next request boundary) and its `before_stop` drain hook (the
+    /// would-stop boundary), so text pushed mid-turn reaches the model in the
+    /// same run (ADR-0033 D3/D5/D6).
+    steering: UserMessageQueue,
+    /// The disposed flag, outside [`Inner`] so [`Self::steer`] /
+    /// [`Self::follow_up`] can reject text on a dead handle without waiting on
+    /// the turn's take/put lock. `dispose` sets it while holding that lock, so
+    /// `prompt` — which checks it while holding the same lock — can never slip
+    /// between the flag and the cancel that follows (ADR-0033 D5).
+    disposed: AtomicBool,
+    /// The bounded **follow-up** queue, beside [`Self::steering`] and for the
+    /// same reason: [`Self::follow_up`] never waits on the session lock. The
+    /// app layer's [`follow_up_when_stopped`] hook is appended to the turn's
+    /// `before_stop` bundle *after* steering's adapter, so a boundary where both
+    /// are pending delivers the steer first (ADR-0033 D4). It also receives
+    /// leftover steering demoted when a turn ends (ADR-0033 D7).
+    follow_up: FollowUpQueue,
     listeners: Arc<Mutex<Vec<Listener>>>,
     /// Publisher handle onto the session's bounded event bus (ticket 06): every
     /// [`Self::emit`] sends here and a dedicated dispatcher thread delivers to
@@ -447,10 +493,11 @@ pub fn create_agent_session(options: AgentSessionOptions) -> Result<AgentSession
             session,
             provider: Some(provider),
             tools,
-            disposed: false,
         })),
         cancel: session_cancel,
-        inject_queue: InjectQueue::new(),
+        steering: UserMessageQueue::new(),
+        follow_up: FollowUpQueue::new(),
+        disposed: AtomicBool::new(false),
         listeners,
         bus_tx,
         next_listener_id: AtomicUsize::new(0),
@@ -484,8 +531,8 @@ impl AgentSession {
     /// Run one whole agent turn for `text`, returning the stop reason.
     ///
     /// Synchronous and single-flight: runs on the calling thread, drives the
-    /// code preset through the public turn seam
-    /// ([`slimcode_app::engine::Engine`]) and
+    /// code preset hooks plus the steering adapters through the public turn
+    /// seam ([`slimcode_app::engine::Engine`]) and
     /// mirrors the CLI's turn orchestration (prompt recording, title
     /// inference, best-effort persistence, closing messages on failure /
     /// cancellation). `text` is plain user input — `/` commands are a
@@ -502,8 +549,8 @@ impl AgentSession {
             .inner
             .lock()
             .map_err(|_| "session lock poisoned".to_string())?;
-        if inner.disposed {
-            return Err("session is disposed".to_string());
+        if self.disposed.load(Ordering::Acquire) {
+            return Err(DISPOSED.to_string());
         }
         let Some(provider) = inner.provider.take() else {
             return Err("a turn is already running".to_string());
@@ -518,6 +565,12 @@ impl AgentSession {
         drop(inner);
 
         let outcome = self.run_turn(provider, tools, session, cancel, text);
+        // The turn is over on every outcome — `Completed`, `Cancelled` or a
+        // provider error — so whatever steering never reached a provider request
+        // is stale with respect to it (ADR-0033 D7). Push it, in order, into the
+        // follow-up queue: the next turn answers it at its own would-stop
+        // instead of presenting it as part of the next question.
+        self.demote_leftover_steering();
 
         // Put everything back, whatever the outcome.
         let mut inner = self
@@ -635,22 +688,35 @@ impl AgentSession {
         // second activation of the same skill in one turn still reads as
         // already-loaded exactly as before the pipeline migration.
         let history_for_skill_dedup = session.messages.clone();
-        // The code preset rides the public Engine seam (ADR-0031 D1/D5): the SDK
-        // builds its turn the same way any external host would — through
-        // [`slimcode_app::engine::Engine`], injecting the code default hook
+        // The turn bundle rides the public Engine seam (ADR-0031 D1/D5): the
+        // SDK builds its turn the same way any external host would — through
+        // [`slimcode_app::engine::Engine`], starting from the code default hook
         // bundle rather than a privileged internal path. The Engine borrows the
         // provider for the turn, so it lives in its own scope and hands the
         // provider back before the outcome is assembled.
         let result = {
-            // The code preset and the pending-injection drain ride the same
-            // public Engine seam: assemble the code default hooks, append a
-            // `pre_chat` hook that drains the queue into history, and run the
-            // merged bundle as a `Preset::Custom` (no privileged internals).
+            // The code preset plus steering's two drain adapters ride the same
+            // public Engine seam: assemble the code default hooks, append the
+            // `pre_chat` hook that stages the steering queue before every
+            // provider request, append the `before_stop` hook that picks up a
+            // steer typed during the final answer, and run the merged bundle as
+            // a `Preset::Custom` — the bundle is no longer exactly the code
+            // preset (ADR-0033 D6), and no privileged internals are involved.
             let mut phases =
                 preset::code_phase_hooks(&self.skills, &self.cwd, history_for_skill_dedup);
             phases
                 .pre_chat
-                .push(drain_injections_pre_chat(self.inject_queue.clone()));
+                .push(drain_user_messages_pre_chat(self.steering.clone()));
+            phases
+                .before_stop
+                .push(drain_user_messages_before_stop(self.steering.clone()));
+            // The app layer's follow-up policy rides the same phase, *after*
+            // steering's adapter: both queues pending at one stop boundary are
+            // delivered there in one further request, steering first (ADR-0033
+            // D4). The app owns the policy; the SDK only wires it.
+            phases
+                .before_stop
+                .push(follow_up_when_stopped(self.follow_up.clone()));
             let mut engine = engine::Engine::new(&mut provider, &tools, &self.config)
                 .with_preset(Preset::Custom(phases))
                 .with_run_config(cfg);
@@ -790,8 +856,8 @@ impl AgentSession {
             .inner
             .lock()
             .map_err(|_| "session lock poisoned".to_string())?;
-        if inner.disposed {
-            return Err("session is disposed".to_string());
+        if self.disposed.load(Ordering::Acquire) {
+            return Err(DISPOSED.to_string());
         }
         let Some(mut provider) = inner.provider.take() else {
             return Err("a turn is already running".to_string());
@@ -847,39 +913,109 @@ impl AgentSession {
         self.cancel.cancel();
     }
 
-    /// Queue external text for injection at the next iteration boundary
-    /// (ticket 19). Like [`Self::abort`], this only touches a shared handle
-    /// outside [`Inner`], so it may be called from any thread while a turn is
-    /// running without waiting on the session lock. The current provider call
-    /// is unaffected: the text enters history at the next `pre_chat`, as a
-    /// plain user message. Returns an error when the bounded queue is full —
-    /// no message is ever dropped silently.
-    pub fn inject(&self, text: impl Into<String>) -> Result<(), String> {
-        self.inject_queue.push(text)
+    /// Queue a **steering message**: text for the running turn, delivered as an
+    /// ordinary user message before the model's next request (ADR-0033 D3).
+    ///
+    /// Like [`Self::abort`], this only touches a shared handle outside
+    /// [`Inner`], so it may be called from any thread while a turn is running
+    /// without waiting on the session lock. The current provider call is
+    /// unaffected; the text enters history at the next `pre_chat` boundary, or
+    /// at the would-stop boundary if the agent was already finishing, and is
+    /// announced through the message sink like any other entry. Queued before a
+    /// turn starts, it follows the prompt in that turn's first request.
+    ///
+    /// Returns an error when the bounded queue is full — naming its capacity —
+    /// so no message is ever dropped silently — and the disposed error once the
+    /// session is disposed, so a dead handle cannot swallow text either.
+    pub fn steer(&self, text: impl Into<String>) -> Result<(), String> {
+        self.enqueue(&self.steering, text)
     }
 
-    /// Dispose the session: reject every later `prompt`, cancel an in-flight
-    /// turn, and drop all subscribers.
+    /// Queue a **follow-up message**: text for the running turn that the agent
+    /// should answer *after* it finishes what it is doing (ADR-0033 D3/D4).
     ///
-    /// Drops every listener first, so once a turn is released by the cancel
-    /// below it can no longer race an event into a listener that dispose is
-    /// meant to drop; then sets the disposed flag so later `prompt` calls
-    /// fail with an error containing `"session is disposed"`, and cancels the
-    /// shared token so an in-flight turn ends `Cancelled` at its next
-    /// boundary. Idempotent.
+    /// Like [`Self::steer`], this only touches a shared handle outside
+    /// [`Inner`], so it is callable from any thread while a turn runs without
+    /// waiting on the session lock, and it never interrupts the request in
+    /// flight. The app layer's `before_stop` hook stages it at the boundary
+    /// where the model would otherwise stop, so the same run takes exactly one
+    /// more iteration — no new prompt and no second turn boundary. Queued before
+    /// the prompt, it is answered after that turn's first answer.
+    ///
+    /// Returns an error when the bounded queue is full — naming its capacity —
+    /// so no message is ever dropped silently — and the disposed error once the
+    /// session is disposed, so a dead handle cannot swallow text either.
+    pub fn follow_up(&self, text: impl Into<String>) -> Result<(), String> {
+        self.enqueue(&self.follow_up, text)
+    }
+
+    /// Push one pending entry unless the session is disposed.
+    ///
+    /// The flag is re-checked after the push: a `dispose` that raced this call
+    /// has already drained both queues, so an entry accepted in that window is
+    /// withdrawn again and reported as the disposed error instead of being
+    /// retained by a dead handle. A double drain cannot lose anything a caller
+    /// still owns — the caller of the failed push keeps its own text.
+    fn enqueue(&self, queue: &UserMessageQueue, text: impl Into<String>) -> Result<(), String> {
+        if self.disposed.load(Ordering::Acquire) {
+            return Err(DISPOSED.to_string());
+        }
+        queue.push(text)?;
+        if self.disposed.load(Ordering::Acquire) {
+            queue.drain();
+            return Err(DISPOSED.to_string());
+        }
+        Ok(())
+    }
+
+    /// Withdraw every undelivered message and hand the text back (ADR-0033 D5).
+    ///
+    /// Drains both queues — steering and follow-up — in one shot and returns
+    /// each queue's entries in push order. Like [`Self::steer`] /
+    /// [`Self::follow_up`] it takes no session lock, so a host may withdraw
+    /// while a turn runs: the provider request already in flight and the
+    /// messages already delivered are untouched, and only text that had not
+    /// reached a provider request yet is returned. Nothing withdrawn is ever
+    /// delivered; an empty pair returns empty vectors.
+    ///
+    /// Steering demoted at the end of an earlier turn is reported under
+    /// [`PendingMessages::follow_up`], since that is where it waits (ADR-0033
+    /// D7).
+    pub fn clear_pending(&self) -> PendingMessages {
+        PendingMessages {
+            steering: self.steering.drain(),
+            follow_up: self.follow_up.drain(),
+        }
+    }
+
+    /// Dispose the session: reject every later `prompt`, `steer` and
+    /// `follow_up`, clear both pending queues, cancel an in-flight turn, and
+    /// drop all subscribers (ADR-0033 D5).
+    ///
+    /// Sets the disposed flag first, while holding the session lock, so a
+    /// `prompt` that is taking the turn state either sees the flag and errors or
+    /// already holds the lock and gets cancelled by the token below — never both
+    /// missed. Then clears both queues — disposal is the one exit that drops
+    /// pending text rather than handing it back — and runs the existing
+    /// teardown: drops every listener so a released turn can no longer race an
+    /// event into a listener that dispose is meant to drop, and cancels the
+    /// shared token so an in-flight turn ends `Cancelled` at its next boundary.
+    /// Idempotent and callable from any thread.
     pub fn dispose(&self) {
+        {
+            let _inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            self.disposed.store(true, Ordering::Release);
+        }
+        // Both queues go first: the flag above already rejects new text, so
+        // nothing can be queued behind these drains, and no drain thread owns
+        // what they release.
+        self.steering.drain();
+        self.follow_up.drain();
         self.listeners
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clear();
-        self.inner
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .disposed = true;
         self.cancel.cancel();
-        // Release any not-yet-delivered injections: no drain thread owns them,
-        // so clearing here keeps disposal from retaining host text.
-        self.inject_queue.clear();
         // Stop the dispatcher. Clearing the subscribers above already silences
         // every later delivery; this additionally retires the thread so a
         // disposed-but-not-yet-dropped session (the FFI keeps its handle) does
@@ -887,6 +1023,23 @@ impl AgentSession {
         // gone: its later publishes fail (dropped) and its flush is a no-op, so
         // it unwinds cleanly rather than blocking.
         let _ = self.bus_tx.send(bus::BusMsg::Shutdown);
+    }
+
+    /// Demote steering that never reached a provider request into the
+    /// follow-up queue (ADR-0033 D7). Called once per finished turn, on every
+    /// outcome.
+    ///
+    /// A steer that missed both the request boundary and `before_stop` is stale
+    /// with respect to the turn it was aimed at: keeping it as steering would
+    /// deliver it *in front of* the next prompt's first request, presenting it as
+    /// part of a question it never addressed. Degrading it to a follow-up means
+    /// the next turn answers it after its own answer. Entries append behind
+    /// whatever is already queued; what does not fit the follow-up queue's bound
+    /// stays in the steering queue (delivered at the next `pre_chat`), so nothing
+    /// is ever dropped. A `steer` issued with no turn running is untouched — no
+    /// just-ended turn exists for it to be stale against.
+    fn demote_leftover_steering(&self) {
+        self.steering.move_front_into(&self.follow_up);
     }
 
     /// Persist one message, swallowing failures (best-effort, ADR-0009 D6).

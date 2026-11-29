@@ -15,7 +15,7 @@ use crossterm::event::{self, Event};
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 
-use crate::app::{App, Effect};
+use crate::app::{App, Effect, PendingKind};
 use crate::handler::{ControlFlow, Emitter, Prompt, UiHandler};
 use crate::render::RenderItem;
 
@@ -110,14 +110,8 @@ fn drive_turn<H: UiHandler>(
             match event::poll(Duration::from_millis(FRAME_MS)) {
                 Ok(true) => match event::read() {
                     Ok(Event::Key(key)) if ui_error.is_none() => {
-                        match app.handle_key_running(key) {
-                            Some(Effect::QuitAfterTurn) => *quit_after_turn = true,
-                            // Esc: abort the in-flight request / tool at the
-                            // next runner boundary; the worker drains and joins
-                            // as usual and the turn ends cancelled.
-                            Some(Effect::CancelRunning) => handler.cancel(),
-                            _ => {}
-                        }
+                        let effect = app.handle_key_running(key);
+                        apply_running_effect(handler, app, effect, quit_after_turn);
                     }
                     // The wheel keeps scrolling the transcript during a turn:
                     // it is a view gesture, not a cancel and not an input.
@@ -164,10 +158,277 @@ fn drain(rx: &mpsc::Receiver<RenderItem>, app: &mut App) {
     }
 }
 
+/// Fulfil one intent the reducer produced while a turn ran.
+///
+/// A running turn takes its own keymap ([`App::handle_key_running`]), and these
+/// are its side effects:
+///
+/// - Esc aborts: `cancel` stops the turn at its next runner boundary, then
+///   `withdraw_pending` hands back everything that never reached the model, so
+///   the composer gets it back instead of it being lost.
+/// - Enter steers, Alt+Enter queues a follow-up; both are accepted by the
+///   handler and *then* shown as a queued line — a refused entry is an error
+///   line plus the text back in the composer, never a silent loss.
+///
+/// Split out of the loop so the wiring is unit-testable without a terminal
+/// (the loop itself stays raw I/O plus channel plumbing).
+fn apply_running_effect<H: UiHandler + ?Sized>(
+    handler: &H,
+    app: &mut App,
+    effect: Option<Effect>,
+    quit_after_turn: &mut bool,
+) {
+    match effect {
+        Some(Effect::QuitAfterTurn) => *quit_after_turn = true,
+        Some(Effect::CancelRunning) => {
+            handler.cancel();
+            let withdrawn = handler.withdraw_pending();
+            app.withdraw_pending(&withdrawn);
+        }
+        Some(Effect::Steer(text)) => queue(app, PendingKind::Steering, handler.steer(&text), text),
+        Some(Effect::FollowUp(text)) => {
+            queue(app, PendingKind::FollowUp, handler.follow_up(&text), text)
+        }
+        // The running keymap emits nothing else: prompts, commands, session
+        // loads and quitting are idle intents. Ignoring one here would be a
+        // reducer bug, not a user action.
+        Some(_) | None => {}
+    }
+}
+
+/// Show an accepted queue entry, or report a refused one and hand the text
+/// back to the composer (a full queue must never swallow it).
+fn queue(app: &mut App, kind: PendingKind, accepted: Result<(), String>, text: String) {
+    match accepted {
+        Ok(()) => app.pending_queued(kind, text),
+        Err(e) => {
+            app.apply(RenderItem::Error(format!(
+                "{} message not queued: {e}",
+                kind.noun()
+            )));
+            app.restore_input(&text);
+        }
+    }
+}
+
 /// Draw one frame.
 fn draw(terminal: &mut Terminal<CrosstermBackend<Stdout>>, app: &mut App) -> Result<(), String> {
     terminal
         .draw(|frame| app.draw(frame, frame.area()))
         .map(|_| ())
         .map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use std::sync::Mutex;
+
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+    use ratatui::buffer::Buffer;
+
+    use crate::app::App;
+    use crate::footer::ContextUsage;
+    use crate::handler::{CompletionItem, CompletionProvider, Prompt, TurnReport};
+
+    /// No `/` candidates: these tests never touch the popup.
+    struct NoCompletions;
+
+    impl CompletionProvider for NoCompletions {
+        fn complete(&self, _input: &str) -> Vec<CompletionItem> {
+            Vec::new()
+        }
+    }
+
+    /// A handler that records the queue calls the frame loop makes, so the
+    /// wiring is asserted without a session or a terminal.
+    #[derive(Default)]
+    struct Recorder {
+        steered: Mutex<Vec<String>>,
+        follow_ups: Mutex<Vec<String>>,
+        cancels: Mutex<usize>,
+        /// What `withdraw_pending` hands back (the queues' leftovers).
+        withdrawn: Mutex<Vec<String>>,
+        /// The answer a full queue gives.
+        full: bool,
+    }
+
+    impl UiHandler for Recorder {
+        fn on_effect(&mut self, _effect: Effect, _emit: &mut dyn FnMut(RenderItem)) -> ControlFlow {
+            ControlFlow::Continue
+        }
+
+        fn submit(&self, _prompt: Prompt, _emit: &Emitter) -> Result<TurnReport, String> {
+            Ok(TurnReport::default())
+        }
+
+        fn cancel(&self) {
+            *self.cancels.lock().unwrap() += 1;
+        }
+
+        fn steer(&self, text: &str) -> Result<(), String> {
+            if self.full {
+                return Err("user message queue is full (64)".to_string());
+            }
+            self.steered.lock().unwrap().push(text.to_string());
+            Ok(())
+        }
+
+        fn follow_up(&self, text: &str) -> Result<(), String> {
+            if self.full {
+                return Err("user message queue is full (64)".to_string());
+            }
+            self.follow_ups.lock().unwrap().push(text.to_string());
+            Ok(())
+        }
+
+        fn withdraw_pending(&self) -> Vec<String> {
+            self.withdrawn.lock().unwrap().clone()
+        }
+    }
+
+    fn app() -> App {
+        App::new(
+            "~/proj",
+            "sess-1",
+            "model-x",
+            "9.9.9",
+            Box::new(NoCompletions),
+            ContextUsage::new(0.0, 200_000),
+        )
+    }
+
+    fn key(code: KeyCode) -> KeyEvent {
+        KeyEvent::new(code, KeyModifiers::NONE)
+    }
+
+    fn alt(code: KeyCode) -> KeyEvent {
+        KeyEvent::new(code, KeyModifiers::ALT)
+    }
+
+    fn type_text(app: &mut App, text: &str) {
+        for c in text.chars() {
+            app.handle_key_running(key(KeyCode::Char(c)));
+        }
+    }
+
+    fn buffer(app: &mut App, w: u16, h: u16) -> Buffer {
+        let backend = TestBackend::new(w, h);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|frame| app.draw(frame, frame.area()))
+            .unwrap();
+        terminal.backend().buffer().clone()
+    }
+
+    fn has(buffer: &Buffer, needle: &str) -> bool {
+        (0..buffer.area.height).any(|y| {
+            (0..buffer.area.width)
+                .map(|x| buffer.cell((x, y)).unwrap().symbol().to_string())
+                .collect::<String>()
+                .contains(needle)
+        })
+    }
+
+    /// Type `text` into the live composer and press `submit` — the exact key
+    /// sequence the frame loop sees while a turn runs.
+    fn send(app: &mut App, handler: &Recorder, text: &str, submit: KeyEvent) {
+        app.set_running(true);
+        type_text(app, text);
+        let effect = app.handle_key_running(submit);
+        apply_running_effect(handler, app, effect, &mut false);
+    }
+
+    #[test]
+    fn enter_while_running_steers_through_the_handler() {
+        let handler = Recorder::default();
+        let mut app = app();
+        send(&mut app, &handler, "check the tests", key(KeyCode::Enter));
+
+        assert_eq!(*handler.steered.lock().unwrap(), ["check the tests"]);
+        assert!(handler.follow_ups.lock().unwrap().is_empty());
+        // Accepted, so the transcript shows it as queued.
+        assert!(has(
+            &buffer(&mut app, 72, 16),
+            "queued steering: check the tests"
+        ));
+    }
+
+    #[test]
+    fn alt_enter_while_running_queues_a_follow_up() {
+        let handler = Recorder::default();
+        let mut app = app();
+        send(
+            &mut app,
+            &handler,
+            "also check the tests",
+            alt(KeyCode::Enter),
+        );
+
+        assert_eq!(
+            *handler.follow_ups.lock().unwrap(),
+            ["also check the tests"]
+        );
+        assert!(handler.steered.lock().unwrap().is_empty());
+        assert!(has(
+            &buffer(&mut app, 72, 16),
+            "queued follow-up: also check the tests"
+        ));
+    }
+
+    #[test]
+    fn escape_aborts_and_restores_the_withdrawn_text() {
+        let handler = Recorder {
+            withdrawn: Mutex::new(vec!["stop editing".to_string()]),
+            ..Recorder::default()
+        };
+        let mut app = app();
+        app.set_running(true);
+        app.pending_queued(PendingKind::Steering, "stop editing");
+
+        let effect = app.handle_key_running(key(KeyCode::Esc));
+        apply_running_effect(&handler, &mut app, effect, &mut false);
+
+        assert_eq!(*handler.cancels.lock().unwrap(), 1, "the turn is aborted");
+        assert_eq!(app.input_text(), "stop editing", "the text comes back");
+        assert!(!has(&buffer(&mut app, 72, 16), "queued steering"));
+    }
+
+    #[test]
+    fn a_full_queue_surfaces_the_error_and_keeps_the_text() {
+        let handler = Recorder {
+            full: true,
+            ..Recorder::default()
+        };
+        let mut app = app();
+        send(&mut app, &handler, "check the tests", key(KeyCode::Enter));
+
+        let buffer = buffer(&mut app, 72, 16);
+        assert!(has(
+            &buffer,
+            "steering message not queued: user message queue is full (64)"
+        ));
+        assert!(!has(&buffer, "queued steering"));
+        assert_eq!(app.input_text(), "check the tests", "nothing is lost");
+    }
+
+    #[test]
+    fn quit_after_turn_only_arms_the_flag() {
+        let handler = Recorder::default();
+        let mut app = app();
+        let mut quit = false;
+        // Plain `c` types into the composer; Ctrl+C is the quit flag.
+        let effect = app.handle_key_running(key(KeyCode::Char('c')));
+        apply_running_effect(&handler, &mut app, effect, &mut quit);
+        assert!(!quit);
+        assert_eq!(app.input_text(), "c");
+        let effect =
+            app.handle_key_running(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
+        apply_running_effect(&handler, &mut app, effect, &mut quit);
+        assert!(quit);
+        assert_eq!(*handler.cancels.lock().unwrap(), 0, "quitting never aborts");
+    }
 }

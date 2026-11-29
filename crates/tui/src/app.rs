@@ -76,6 +76,15 @@ const SCROLLBAR_FADE_TICKS: u8 = 12;
 const HEADER_HINTS: &str =
     "/help for commands · /skills to run · ↑ history · Ctrl+O expand · Ctrl+T todos";
 
+/// The input box's top border advertises the mid-turn gestures while a turn
+/// runs (Enter steers the run, Alt+Enter queues a follow-up, Esc aborts and
+/// hands the queued text back). Dropped on terminals too narrow for it.
+const RUNNING_HINT: &str = "Enter steer · Alt+Enter follow-up · Esc abort";
+
+/// Placeholder of the empty composer while a turn runs: the idle one advertises
+/// idle-only gestures (Enter submits a new prompt, ↑ recalls history).
+const RUNNING_PLACEHOLDER: &str = "steer the run… Enter steers, Alt+Enter follow-up";
+
 /// The session picker's header title (left column).
 const PICKER_TITLE: &str = "Sessions (this project)";
 
@@ -112,6 +121,26 @@ pub struct StatusLine {
     /// [`RenderItem::SessionChanged`] before the CLI re-establishes it
     /// (ticket 05); the footer hides the segment then.
     pub context: Option<ContextUsage>,
+}
+
+/// Which queue a queued transcript line stands for (ADR-0033 D3/D4):
+/// `Enter` queues a **steering message**, `Alt+Enter` a **follow-up message**.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PendingKind {
+    /// Enters the model's next request (or the would-stop boundary).
+    Steering,
+    /// Answered when the agent would otherwise stop.
+    FollowUp,
+}
+
+impl PendingKind {
+    /// The noun the transcript and the queue-failure lines use.
+    pub fn noun(self) -> &'static str {
+        match self {
+            PendingKind::Steering => "steering",
+            PendingKind::FollowUp => "follow-up",
+        }
+    }
 }
 
 /// Lifecycle state of a paired tool block.
@@ -154,6 +183,19 @@ pub enum Entry {
         output: String,
         status: ToolStatus,
     },
+    /// A text queued for the running turn that the runtime has accepted and
+    /// not delivered yet: `Enter` queues a steering message, `Alt+Enter` a
+    /// follow-up (ADR-0033 D3/D4). It turns into an ordinary [`Entry::UserPrompt`]
+    /// block at the transcript position it was queued in once the message
+    /// reaches the model, so a delivered steering or follow-up message reads
+    /// exactly like a typed prompt (a replay cannot tell them apart either,
+    /// ADR-0033 D6).
+    Pending {
+        /// Which queue it waits in.
+        kind: PendingKind,
+        /// The text, verbatim.
+        text: String,
+    },
     /// A skill active block: the full `<skill>` block of an activated skill,
     /// shown as one unit (header + content) instead of a `read` tool block or
     /// a plain user prompt.
@@ -186,13 +228,24 @@ pub enum Effect {
     /// Quit the TUI (Ctrl+C / Ctrl+D while idle).
     Quit,
     /// Quit after the currently running turn finishes (Ctrl+C / Ctrl+D while
-    /// a turn runs; the worker keeps streaming, keys are otherwise ignored
-    /// until the turn ends, then the TUI exits).
+    /// a turn runs; the worker keeps streaming and the composer keeps taking
+    /// steering input until the turn ends, then the TUI exits).
     QuitAfterTurn,
     /// Cancel the running turn at the next runner boundary (Esc while a turn
     /// runs): the worker aborts its in-flight request / tool and returns to
-    /// idle with whatever already streamed/applied kept.
+    /// idle with whatever already streamed/applied kept. The shell then
+    /// withdraws the pending queues and hands the text back
+    /// ([`App::withdraw_pending`]), so nothing queued is lost.
     CancelRunning,
+    /// Steer the running turn with this text (Enter while a turn runs): it
+    /// enters the model's next request as an ordinary user message (ADR-0033
+    /// D3). A concurrent `prompt` is refused, so this is what submitting
+    /// mid-turn means.
+    Steer(String),
+    /// Queue this text as a follow-up for the running turn (Alt+Enter while a
+    /// turn runs): the same run answers it when the agent would otherwise
+    /// stop (ADR-0033 D4).
+    FollowUp(String),
 }
 
 /// Active ↑/↓ history-recall state: the index into [`App::history`] whose
@@ -379,13 +432,26 @@ impl App {
         SPINNER_FRAMES[self.spinner_frame % SPINNER_FRAMES.len()]
     }
 
-    /// Key handling while a turn runs on the worker thread (ticket 07 R3):
-    /// bare Esc cancels the running turn ([`Effect::CancelRunning`]);
-    /// Ctrl+C / Ctrl+D set a quit-after-turn flag (the current turn keeps
-    /// streaming to completion); Ctrl+T folds or unfolds the Todo panel — the
-    /// panel matters most while work is happening, so it stays reachable;
-    /// every other key is ignored. Called by the shell's running loop instead
-    /// of [`App::handle_key`].
+    /// Key handling while a turn runs on the worker thread (ticket 07 R3,
+    /// ADR-0033 D1): the composer stays live so a mid-turn key can redirect the
+    /// run instead of being dropped.
+    ///
+    /// - `Enter` steers ([`Effect::Steer`]): the text reaches the model before
+    ///   its next request. A second `prompt` is refused, so this is what
+    ///   submitting during a turn means.
+    /// - `Alt+Enter` queues a follow-up ([`Effect::FollowUp`]): the same run
+    ///   answers it when it would otherwise stop.
+    /// - `Shift+Enter` / `Ctrl+J` insert a newline and every other editing key
+    ///   edits the box; `↑`/`↓`/`Tab` and the paging keys stay idle-only
+    ///   (history recall, `/` completion and transcript paging are idle
+    ///   gestures, and `/` commands are idle-only anyway).
+    /// - bare `Esc` cancels the run ([`Effect::CancelRunning`]); the shell then
+    ///   withdraws the queues and hands the text back.
+    /// - `Ctrl+C` / `Ctrl+D` set a quit-after-turn flag (the current turn keeps
+    ///   streaming to completion); `Ctrl+T` folds or unfolds the Todo panel —
+    ///   the panel matters most while work is happening, so it stays reachable.
+    ///
+    /// Called by the shell's running loop instead of [`App::handle_key`].
     pub fn handle_key_running(&mut self, key: KeyEvent) -> Option<Effect> {
         if key.modifiers.contains(KeyModifiers::CONTROL) {
             match key.code {
@@ -403,7 +469,105 @@ impl App {
         if key.code == KeyCode::Esc && key.modifiers.is_empty() {
             return Some(Effect::CancelRunning);
         }
-        None
+        match key.code {
+            // Alt+Enter queues a follow-up, Shift+Enter edits like the idle
+            // reducer: the same Enter key, one modifier apart per intent.
+            KeyCode::Enter if key.modifiers.contains(KeyModifiers::ALT) => {
+                self.queue_running_input(PendingKind::FollowUp)
+            }
+            KeyCode::Enter if key.modifiers.contains(KeyModifiers::SHIFT) => {
+                self.input.insert_newline();
+                None
+            }
+            KeyCode::Enter => self.queue_running_input(PendingKind::Steering),
+            // Idle-only gestures: history recall, `/` completion and paging the
+            // transcript never act on a running turn.
+            KeyCode::Up | KeyCode::Down | KeyCode::Tab | KeyCode::PageUp | KeyCode::PageDown => {
+                None
+            }
+            // Everything else edits the composer, like the idle reducer's
+            // fall-through (Ctrl+J is pi's newline key).
+            _ => {
+                if key.code == KeyCode::Char('j') && key.modifiers.contains(KeyModifiers::CONTROL) {
+                    self.input.insert_newline();
+                } else {
+                    self.input.input(key);
+                }
+                None
+            }
+        }
+    }
+
+    /// Take the composer as a mid-turn queued entry of `kind`: clear the box,
+    /// record the text in the recall snapshot, and resolve it into an
+    /// [`Effect`].
+    ///
+    /// The record is the in-memory ↑/↓ snapshot only — the CLI writes its own
+    /// `HistoryStore` from `submit`, and the queue path has no emit seam: a
+    /// failed history write must not turn an accepted entry into an error (the
+    /// text *is* queued). A steering message therefore survives in recall for
+    /// this process, not across a restart.
+    ///
+    /// Slash input is refused with a notice and stays in the box: the command
+    /// registry's semantics (session switching, quitting, replay) are
+    /// idle-only, and handing the literal `/help` to the model would be worse
+    /// than saying so. An empty box queues nothing.
+    fn queue_running_input(&mut self, kind: PendingKind) -> Option<Effect> {
+        let text = self.input_text();
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        if trimmed.starts_with('/') {
+            self.transcript.push(Entry::Notice(
+                "commands are idle-only; wait for the turn to end".to_string(),
+            ));
+            self.reset_view();
+            return None;
+        }
+        let text = trimmed.to_string();
+        self.clear_input();
+        self.record_prompt(text.clone());
+        Some(match kind {
+            PendingKind::Steering => Effect::Steer(text),
+            PendingKind::FollowUp => Effect::FollowUp(text),
+        })
+    }
+
+    /// Show a queued entry in the transcript. The shell calls this only after
+    /// the runtime accepted the text, so the transcript never claims a message
+    /// the queue does not hold (a full queue shows an error line and hands the
+    /// text back instead).
+    pub fn pending_queued(&mut self, kind: PendingKind, text: impl Into<String>) {
+        self.transcript.push(Entry::Pending {
+            kind,
+            text: text.into(),
+        });
+        self.reset_view();
+    }
+
+    /// Hand `text` back to the composer after the runtime refused it, appended
+    /// as its own line so nothing the user already typed is lost.
+    pub fn restore_input(&mut self, text: &str) {
+        let existing = self.input_text();
+        let restored = if existing.trim().is_empty() {
+            text.to_string()
+        } else {
+            format!("{existing}\n{text}")
+        };
+        self.set_input_text(&restored);
+    }
+
+    /// Every pending queue was withdrawn (Esc aborted the turn): drop the
+    /// queued lines and hand the withdrawn text back to the composer, so
+    /// nothing queued is lost silently (ADR-0033 D1/D5).
+    pub fn withdraw_pending(&mut self, withdrawn: &[String]) {
+        self.transcript
+            .retain(|entry| !matches!(entry, Entry::Pending { .. }));
+        for text in withdrawn {
+            self.restore_input(text);
+        }
+        self.reset_view();
     }
 
     /// Append a boxed user prompt block (typed, recalled, or `/!!`-replayed
@@ -1194,7 +1358,21 @@ impl App {
             }
             RenderItem::Notice(text) => self.transcript.push(Entry::Notice(text)),
             RenderItem::Error(text) => self.transcript.push(Entry::Error(text)),
-            RenderItem::UserPrompt(text) => self.transcript.push(Entry::UserPrompt { text }),
+            RenderItem::UserPrompt(text) => {
+                // A user message the front end did not echo itself: a delivered
+                // steering / follow-up entry (or one demoted into a later
+                // turn's would-stop). It is an ordinary user message in the
+                // Message history, so it renders as the same boxed block a
+                // typed prompt gets; a matching queued line turns into it in
+                // place, so the transcript keeps delivery order.
+                let queued = self.transcript.iter().rposition(
+                    |entry| matches!(entry, Entry::Pending { text: t, .. } if *t == text),
+                );
+                match queued {
+                    Some(idx) => self.transcript[idx] = Entry::UserPrompt { text },
+                    None => self.transcript.push(Entry::UserPrompt { text }),
+                }
+            }
             RenderItem::Skill { name, content } => {
                 self.transcript.push(Entry::Skill { name, content })
             }
@@ -1585,9 +1763,17 @@ fn render_input(
     // Borderless-sides editor (ticket 01, pi editor): full-width top and
     // bottom `─` lines with no corners and no vertical sides. While a turn
     // runs the top border embeds the runner status, left-aligned, matching
-    // pi's embedWorkingStatus (`── ⠋ Working... ────`).
+    // pi's embedWorkingStatus (`── ⠋ Working... ────`), and the mid-turn key
+    // hint after it, so steering and follow-up are discoverable exactly when
+    // they are available (ADR-0033 D1).
     let status: String = if running {
-        format!("── {spinner} {WORKING_MESSAGE} ")
+        let full = format!("── {spinner} {WORKING_MESSAGE} · {RUNNING_HINT} ");
+        // Narrow terminals keep the short status; the hint is a nicety.
+        if display_width(full.as_str()) + 2 <= width {
+            full
+        } else {
+            format!("── {spinner} {WORKING_MESSAGE} ")
+        }
     } else {
         String::new()
     };
@@ -1602,7 +1788,12 @@ fn render_input(
     let content_width = width.saturating_sub(1); // 1-space left inset
     if input.is_empty() {
         // Placeholder: a cursor-width space plus the dim placeholder text.
-        let placeholder = input.placeholder_text().to_string();
+        // Running it names the mid-turn gestures, not the idle ones.
+        let placeholder = if running {
+            RUNNING_PLACEHOLDER.to_string()
+        } else {
+            input.placeholder_text().to_string()
+        };
         let pad = content_width.saturating_sub(1 + display_width(&placeholder));
         lines.push(Line::from(vec![
             Span::raw(" "),
@@ -1680,6 +1871,25 @@ fn entry_rows(
             .lines()
             .map(|l| Line::styled(l.to_string(), fg(Token::Dim)))
             .collect(),
+        // A queued entry: dim italic, prefixed with its queue, so it reads as
+        // pending rather than as something the model already saw. A multi-line
+        // entry keeps its lines indented under the same prefix.
+        Entry::Pending { kind, text } => {
+            let mut rows: Vec<Line<'static>> = Vec::new();
+            let style = fg(Token::Dim).add_modifier(Modifier::ITALIC);
+            for (i, line) in text.lines().enumerate() {
+                let row = if i == 0 {
+                    format!("queued {}: {line}", kind.noun())
+                } else {
+                    format!("  {line}")
+                };
+                rows.push(Line::styled(row, style));
+            }
+            if rows.is_empty() {
+                rows.push(Line::styled(format!("queued {}: ", kind.noun()), style));
+            }
+            rows
+        }
         Entry::Error(text) => text
             .lines()
             .map(|l| Line::styled(l.to_string(), fg(Token::Error)))
@@ -4431,11 +4641,16 @@ mod tests {
     }
 
     #[test]
-    fn running_keys_ignore_all_except_ctrl_c_d() {
+    fn running_keys_edit_the_composer_and_keep_the_global_bindings() {
         let mut app = seeded_app();
-        // Ordinary keys are ignored while a turn runs.
+        // Ordinary keys type into the composer (ADR-0033 D1: the box stays
+        // live while a turn runs), and Enter on an empty box sends nothing.
         assert_eq!(app.handle_key_running(key(KeyCode::Char('a'))), None);
+        assert_eq!(app.input_text(), "a");
+        assert_eq!(app.handle_key_running(key(KeyCode::Backspace)), None);
+        assert_eq!(app.input_text(), "");
         assert_eq!(app.handle_key_running(key(KeyCode::Enter)), None);
+        // Ctrl+O stays idle-only (it is not part of the mid-turn keymap).
         assert_eq!(app.handle_key_running(ctrl_key('o')), None);
         // Ctrl+T still folds the Todo panel: the list changes most while a turn
         // runs, so the gesture must not be swallowed by the running loop.
@@ -4451,6 +4666,18 @@ mod tests {
             app.handle_key_running(ctrl_key('d')),
             Some(Effect::QuitAfterTurn)
         );
+        // Idle-only gestures never produce effects mid-turn: history recall,
+        // the `/` popup and transcript paging are idle gestures.
+        for code in [
+            KeyCode::Up,
+            KeyCode::Down,
+            KeyCode::Tab,
+            KeyCode::PageUp,
+            KeyCode::PageDown,
+        ] {
+            assert_eq!(app.handle_key_running(key(code)), None, "{code:?}");
+        }
+        assert_eq!(app.input_text(), "", "none of them touched the composer");
         // Idle state untouched by running keys.
         assert!(!app.status.running);
     }
@@ -4483,6 +4710,251 @@ mod tests {
         );
         // A cancel never touches the quit-after-turn flag or running state.
         assert!(!app.status.running);
+    }
+
+    // --- steering / follow-up ---------------------------------------------
+
+    fn alt_key(code: KeyCode) -> KeyEvent {
+        KeyEvent::new(code, KeyModifiers::ALT)
+    }
+
+    #[test]
+    fn enter_while_a_turn_runs_queues_a_steering_message() {
+        let mut app = seeded_app();
+        app.set_running(true);
+        app.apply(RenderItem::Text("working\n".to_string()));
+
+        // The composer stays live while a turn runs: typing edits the box.
+        type_text(&mut app, "check the tests");
+        assert_eq!(app.input_text(), "check the tests");
+
+        // Enter steers instead of submitting a new prompt (a second prompt is
+        // rejected while a turn runs, ADR-0033 D1).
+        assert_eq!(
+            app.handle_key_running(key(KeyCode::Enter)),
+            Some(Effect::Steer("check the tests".to_string()))
+        );
+        assert_eq!(app.input_text(), "", "the sent text leaves the box");
+
+        // The shell shows the entry only once the runtime accepted it.
+        app.pending_queued(PendingKind::Steering, "check the tests");
+        let buffer = render_buffer(&mut app, 72, 16);
+        assert!(
+            buffer_contains(&buffer, "queued steering: check the tests"),
+            "the queued text is visible in the transcript"
+        );
+    }
+
+    #[test]
+    fn alt_enter_while_a_turn_runs_queues_a_follow_up() {
+        let mut app = seeded_app();
+        app.set_running(true);
+        type_text(&mut app, "also check the tests");
+        assert_eq!(
+            app.handle_key_running(alt_key(KeyCode::Enter)),
+            Some(Effect::FollowUp("also check the tests".to_string()))
+        );
+        assert_eq!(app.input_text(), "");
+
+        app.pending_queued(PendingKind::FollowUp, "also check the tests");
+        let buffer = render_buffer(&mut app, 72, 16);
+        assert!(
+            buffer_contains(&buffer, "queued follow-up: also check the tests"),
+            "a follow-up reads differently from a steering message"
+        );
+    }
+
+    #[test]
+    fn shift_enter_still_edits_a_multi_line_steering_message() {
+        let mut app = seeded_app();
+        app.set_running(true);
+        type_text(&mut app, "first line");
+        assert_eq!(
+            app.handle_key_running(KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT)),
+            None,
+            "Shift+Enter inserts a newline, never steers"
+        );
+        type_text(&mut app, "second line");
+        assert_eq!(app.input_text(), "first line\nsecond line");
+        assert_eq!(
+            app.handle_key_running(key(KeyCode::Enter)),
+            Some(Effect::Steer("first line\nsecond line".to_string()))
+        );
+    }
+
+    #[test]
+    fn enter_on_an_empty_composer_steers_nothing() {
+        let mut app = seeded_app();
+        app.set_running(true);
+        assert_eq!(app.handle_key_running(key(KeyCode::Enter)), None);
+        assert_eq!(app.handle_key_running(alt_key(KeyCode::Enter)), None);
+    }
+
+    #[test]
+    fn slash_input_stays_idle_only_while_a_turn_runs() {
+        let mut app = seeded_app();
+        app.set_running(true);
+        type_text(&mut app, "/help");
+        // A slash line is not a steering message: the literal `/help` must
+        // never reach the model, and the command registry is idle-only.
+        assert_eq!(app.handle_key_running(key(KeyCode::Enter)), None);
+        assert_eq!(app.input_text(), "/help", "the text stays in the box");
+        let buffer = render_buffer(&mut app, 72, 16);
+        assert!(
+            buffer_contains(&buffer, "commands are idle-only"),
+            "the refusal says why"
+        );
+    }
+
+    #[test]
+    fn a_delivered_queued_entry_becomes_an_ordinary_user_message_block() {
+        let mut app = seeded_app();
+        app.set_running(true);
+        app.apply(RenderItem::Text("working\n".to_string()));
+        app.pending_queued(PendingKind::Steering, "check the tests");
+
+        // The SDK delivered it before the model's next request: the CLI emits
+        // the same `UserPrompt` a typed prompt gets (a delivered steering
+        // message is an ordinary user message, ADR-0033 D6).
+        app.apply(RenderItem::UserPrompt("check the tests".to_string()));
+
+        let buffer = render_buffer(&mut app, 72, 20);
+        assert!(
+            !buffer_contains(&buffer, "queued steering"),
+            "the queue line is gone"
+        );
+        let y = row_containing(&buffer, "check the tests").expect("the message renders");
+        assert_eq!(
+            cell_bg_at(&buffer, 0, y),
+            Some(BgToken::UserMessageBg.color()),
+            "it renders as the boxed user block"
+        );
+        let rows: Vec<String> = (0..buffer.area.height)
+            .map(|y| line_at(&buffer, y))
+            .filter(|l| l.contains("check the tests"))
+            .collect();
+        assert_eq!(rows.len(), 1, "exactly one row, not a duplicate: {rows:?}");
+    }
+
+    #[test]
+    fn withdrawing_hands_the_queued_text_back_to_the_composer() {
+        let mut app = seeded_app();
+        app.set_running(true);
+        app.pending_queued(PendingKind::Steering, "stop editing that file");
+        app.pending_queued(PendingKind::FollowUp, "also check the tests");
+
+        // Esc aborts the turn (unchanged) ...
+        assert_eq!(
+            app.handle_key_running(key(KeyCode::Esc)),
+            Some(Effect::CancelRunning)
+        );
+        // ... and the shell withdraws the queues, handing the text back.
+        app.withdraw_pending(&[
+            "stop editing that file".to_string(),
+            "also check the tests".to_string(),
+        ]);
+
+        assert_eq!(
+            app.input_text(),
+            "stop editing that file\nalso check the tests",
+            "nothing is lost: both entries wait in the composer"
+        );
+        let buffer = render_buffer(&mut app, 72, 16);
+        assert!(!buffer_contains(&buffer, "queued"));
+        let input_top = 16 - FOOTER_HEIGHT - INPUT_HEIGHT;
+        let composer: String = (input_top..16 - FOOTER_HEIGHT)
+            .map(|y| line_at(&buffer, y))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            composer.contains("stop editing that file"),
+            "the composer shows it: {composer:?}"
+        );
+    }
+
+    #[test]
+    fn a_withdraw_keeps_what_the_user_typed_meanwhile() {
+        let mut app = seeded_app();
+        app.set_running(true);
+        app.pending_queued(PendingKind::Steering, "queued");
+        // The composer stays editable during the turn, so a withdrawal must not
+        // throw away what was typed into it after the queued entry.
+        type_text(&mut app, "draft");
+        assert_eq!(
+            app.handle_key_running(key(KeyCode::Esc)),
+            Some(Effect::CancelRunning)
+        );
+        app.withdraw_pending(&["queued".to_string()]);
+        assert_eq!(app.input_text(), "draft\nqueued");
+    }
+
+    #[test]
+    fn a_rejected_queue_entry_returns_to_the_composer() {
+        let mut app = seeded_app();
+        app.set_running(true);
+        type_text(&mut app, "check the tests");
+        assert_eq!(
+            app.handle_key_running(key(KeyCode::Enter)),
+            Some(Effect::Steer("check the tests".to_string()))
+        );
+        // The runtime refused it (a full queue): the shell shows the error and
+        // hands the text back instead of dropping it.
+        app.apply(RenderItem::Error(
+            "steering message not queued: queue is full (64)".to_string(),
+        ));
+        app.restore_input("check the tests");
+        let buffer = render_buffer(&mut app, 72, 16);
+        assert!(buffer_contains(&buffer, "queue is full (64)"));
+        assert!(!buffer_contains(&buffer, "queued steering"));
+        let input_top = 16 - FOOTER_HEIGHT - INPUT_HEIGHT;
+        let composer: String = (input_top..16 - FOOTER_HEIGHT)
+            .map(|y| line_at(&buffer, y))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(composer.contains("check the tests"), "{composer:?}");
+    }
+
+    #[test]
+    fn the_running_border_advertises_the_queue_keys() {
+        let mut app = seeded_app();
+        app.set_running(true);
+        let buffer = render_buffer(&mut app, 100, 12);
+        let line = line_at(&buffer, 12 - FOOTER_HEIGHT - INPUT_HEIGHT);
+        assert!(line.contains("Enter steer"), "{line:?}");
+        assert!(line.contains("Alt+Enter follow-up"), "{line:?}");
+        assert!(line.contains("Esc abort"), "{line:?}");
+
+        // The empty composer names the mid-turn gestures too, not the idle
+        // `Enter submits` one.
+        let input_row = line_at(&buffer, 12 - FOOTER_HEIGHT - INPUT_HEIGHT + 1);
+        assert!(input_row.contains("Enter steers"), "{input_row:?}");
+        assert!(!input_row.contains("Enter submits"), "{input_row:?}");
+
+        // A narrow terminal keeps the short status: the hint is a nicety.
+        let narrow = render_buffer(&mut app, 40, 12);
+        let line = line_at(&narrow, 12 - FOOTER_HEIGHT - INPUT_HEIGHT);
+        assert!(line.contains("Working..."), "{line:?}");
+        assert!(!line.contains("Alt+Enter"), "{line:?}");
+
+        // Idle: the placeholder is the idle one again.
+        app.set_running(false);
+        let idle = render_buffer(&mut app, 100, 12);
+        let input_row = line_at(&idle, 12 - FOOTER_HEIGHT - INPUT_HEIGHT + 1);
+        assert!(input_row.contains("Enter submits"), "{input_row:?}");
+    }
+
+    #[test]
+    fn a_session_change_drops_the_queued_lines() {
+        let mut app = seeded_app();
+        app.set_running(true);
+        app.pending_queued(PendingKind::Steering, "for the old session");
+        app.apply(RenderItem::SessionChanged {
+            id: "sess-2".to_string(),
+        });
+        assert!(!buffer_contains(
+            &render_buffer(&mut app, 72, 16),
+            "for the old session"
+        ));
     }
 
     // --- Todo panel -------------------------------------------------------

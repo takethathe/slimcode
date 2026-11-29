@@ -62,6 +62,113 @@ pub enum GuiWireEvent {
     Error { message: String },
 }
 
+/// The pending-input list as the queue channel carries it: text the host
+/// queued through `steer` / `follow_up` and has not yet seen delivered
+/// (ADR-0033 D3/D5). The host owns this list because the SDK exposes no peek
+/// API — it records what it accepted and prunes each entry when the delivered
+/// user message arrives on the event stream (see
+/// [`PendingMessages::take_delivered`]).
+///
+/// Declared here rather than deriving `Serialize` on the SDK's
+/// `slimcode_sdk::PendingMessages` (which it mirrors field for field), so the
+/// wire shape (`steering` / `follow_up`, both always present) is this side's to
+/// own: the SDK's public struct does not grow a serialization contract just
+/// because one host mirrors it, and a change to the wire shape breaks this
+/// file.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct PendingMessages {
+    /// Queued **steering messages**, in push order.
+    pub steering: Vec<String>,
+    /// Queued **follow-up messages**, in push order (including steering the
+    /// SDK demoted to a follow-up at the end of an earlier turn).
+    pub follow_up: Vec<String>,
+}
+
+impl PendingMessages {
+    /// Total queued entries.
+    pub fn len(&self) -> usize {
+        self.steering.len() + self.follow_up.len()
+    }
+
+    /// Whether nothing is queued (the composer hides the queue strip).
+    pub fn is_empty(&self) -> bool {
+        self.steering.is_empty() && self.follow_up.is_empty()
+    }
+
+    /// Record one accepted entry (called only after the SDK accepted it, so a
+    /// full queue leaves both sides unchanged).
+    pub fn push(&mut self, kind: PendingKind, text: &str) {
+        match kind {
+            PendingKind::Steering => self.steering.push(text.to_string()),
+            PendingKind::FollowUp => self.follow_up.push(text.to_string()),
+        }
+    }
+
+    /// Drop the entry one delivered user message accounts for; returns whether
+    /// an entry was removed.
+    ///
+    /// The SDK drains a whole queue at a boundary and in push order, so the
+    /// front of a queue is where a delivery most likely comes from — checked
+    /// steering first, because that is the order the two `before_stop` hooks
+    /// stage in (ADR-0033 D4). A `steer` that outlived its turn is demoted into
+    /// the *follow-up* queue (D7) while the host still lists it as steering, so
+    /// a match anywhere in either list is accepted as well.
+    ///
+    /// The text is the only handle there is: a delivered message carries no tag
+    /// (a delivered steering or follow-up message is indistinguishable from a
+    /// typed prompt, ADR-0033 §7), so text identical to what was just prompted
+    /// can pop an entry one boundary early. That is cosmetic — the transcript
+    /// still shows the real delivery — and is the price of not adding an SDK
+    /// peek API.
+    pub fn take_delivered(&mut self, text: &str) -> bool {
+        for queue in [&mut self.steering, &mut self.follow_up] {
+            if queue.first().is_some_and(|front| front == text) {
+                queue.remove(0);
+                return true;
+            }
+        }
+        for queue in [&mut self.steering, &mut self.follow_up] {
+            if let Some(index) = queue.iter().position(|entry| entry == text) {
+                queue.remove(index);
+                return true;
+            }
+        }
+        false
+    }
+}
+
+/// Which queue an entry was submitted to (the composer's two running-state
+/// affordances).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PendingKind {
+    /// Delivered before the model's next request.
+    Steering,
+    /// Answered once the agent would stop, in the same run.
+    FollowUp,
+}
+
+/// One event on the queue channel. The whole pending list travels on every
+/// change — a `steer` / `follow_up`, a withdrawal, a delivery, a session swap —
+/// so the webview replaces its list instead of reconstructing it from deltas.
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum GuiQueueEvent {
+    /// The current pending list (both queues, push order).
+    Queue {
+        steering: Vec<String>,
+        follow_up: Vec<String>,
+    },
+}
+
+impl From<&PendingMessages> for GuiQueueEvent {
+    fn from(pending: &PendingMessages) -> Self {
+        Self::Queue {
+            steering: pending.steering.clone(),
+            follow_up: pending.follow_up.clone(),
+        }
+    }
+}
+
 impl From<&SdkEvent> for GuiWireEvent {
     fn from(event: &SdkEvent) -> Self {
         match event {
@@ -307,5 +414,56 @@ mod tests {
             .collect();
         assert_eq!(tagged.len(), items.len());
         assert_eq!(kinds.len(), items.len());
+    }
+
+    fn pending(steering: &[&str], follow_up: &[&str]) -> PendingMessages {
+        PendingMessages {
+            steering: steering.iter().map(|s| s.to_string()).collect(),
+            follow_up: follow_up.iter().map(|s| s.to_string()).collect(),
+        }
+    }
+
+    #[test]
+    fn queue_event_carries_the_whole_pending_list() {
+        let value = serde_json::to_value(GuiQueueEvent::from(&pending(
+            &["steer one"],
+            &["later", "later still"],
+        )))
+        .unwrap();
+        assert_eq!(kind(&value), "queue");
+        assert_eq!(value["steering"], serde_json::json!(["steer one"]));
+        assert_eq!(
+            value["follow_up"],
+            serde_json::json!(["later", "later still"])
+        );
+    }
+
+    #[test]
+    fn a_delivery_pops_the_queue_front_it_accounts_for() {
+        // Drain order is push order, steering first at a shared boundary
+        // (ADR-0033 D4), so the front of the steering queue goes first.
+        let mut list = pending(&["first", "second"], &["later"]);
+        assert!(list.take_delivered("second"));
+        assert_eq!(list, pending(&["first"], &["later"]));
+        assert!(list.take_delivered("first"));
+        assert!(list.take_delivered("later"));
+        assert!(list.is_empty());
+    }
+
+    #[test]
+    fn a_demoted_steer_is_removed_where_it_is_listed() {
+        // A steer that outlived its turn is demoted into the follow-up queue
+        // (ADR-0033 D7) and may be delivered after an entry the host still
+        // lists as steering: a match anywhere is honoured.
+        let mut list = pending(&["old steer"], &["queued later"]);
+        assert!(list.take_delivered("queued later"));
+        assert_eq!(list, pending(&["old steer"], &[]));
+    }
+
+    #[test]
+    fn an_unrelated_user_message_removes_nothing() {
+        let mut list = pending(&["queued"], &[]);
+        assert!(!list.take_delivered("a typed prompt"));
+        assert_eq!(list.len(), 1);
     }
 }

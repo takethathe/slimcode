@@ -7,10 +7,12 @@
 //! itself ([`slimcode_core::agent::AgentRunner`]) stays the single
 //! non-replaceable core and is *not* part of the public API a preset host
 //! touches. A "code agent" and a "bot agent" are the same Engine with a
-//! different [`Preset`] bundle — the code preset is exactly what
-//! [`AgentSession`](slimcode_sdk::AgentSession) assembles, and the SDK builds
-//! its turns through this seam so its product behaviors are wired the same way
-//! any external host would wire them (defaults enjoy no privileged internals).
+//! different [`Preset`] bundle. [`Preset::Code`] is the "code defaults only"
+//! constructor for hosts; [`AgentSession`](slimcode_sdk::AgentSession) assembles
+//! the code hooks plus its steering `pre_chat` / `before_stop` adapters as
+//! [`Preset::Custom`] (ADR-0033 D6). The SDK builds its turns through this seam
+//! so its product behaviors are wired the same way any external host would wire
+//! them (defaults enjoy no privileged internals).
 //!
 //! An Engine is single-use: it borrows its operands for one [`Engine::run_turn`]
 //! (the host keeps ownership across turns, taking/putting its provider the same
@@ -45,8 +47,9 @@ pub enum Preset {
         cwd: PathBuf,
         history: Vec<AgentMessage>,
     },
-    /// A host brings its own seven-phase bundle (a bot preset, or a custom
-    /// embed): the engine runs exactly those hooks and no defaults of its own.
+    /// A host brings its own eight-phase bundle (a bot preset, a custom embed,
+    /// or the SDK's code-hooks + steering-adapters merge): the engine runs
+    /// exactly those hooks and no defaults of its own.
     Custom(PhaseHooks<'static>),
 }
 
@@ -90,9 +93,12 @@ impl<'a> Engine<'a> {
     }
 
     /// Assemble the **code preset** (ADR-0031 D5): the same operand set plus the
-    /// skill-read interception bundle. This is the seam
-    /// [`AgentSession`](slimcode_sdk::AgentSession) builds its turns on, so the
-    /// code behaviors ride the public surface rather than a privileged path.
+    /// skill-read interception bundle. This is the "code defaults only"
+    /// constructor for hosts; [`AgentSession`](slimcode_sdk::AgentSession) does
+    /// not use it directly, because its turn bundle is the code hooks plus the
+    /// steering `pre_chat` / `before_stop` adapters, run as [`Preset::Custom`]
+    /// (ADR-0033 D6). The code behaviors still ride the public surface rather
+    /// than a privileged path.
     pub fn code(
         provider: &'a mut Box<dyn Provider + Send>,
         tools: &'a [Tool],

@@ -2,11 +2,21 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api } from "../api";
 import { INTERCEPTED_COMMANDS } from "../commands";
 import { chipCategoryForCommitted, CHIP_TONE } from "../chip";
-import type { CompletionItem } from "../types";
+import { queuedEntries } from "../queue";
+import type { CompletionItem, PendingMessages } from "../types";
 
 // The bottom input bar: a multi-line textarea with Enter-to-send and
 // Shift+Enter for a newline (spec user story 21), plus the send / stop buttons
 // (running disables send and enables stop).
+//
+// While a turn runs the same buffer feeds the **steering** / **follow-up**
+// queues instead of being rejected (ADR-0033 D3, ticket 05): Enter (or the
+// `Steer` button) queues text the model reads before its next request, and
+// Cmd/Ctrl+Enter (or `Follow-up`) queues text it answers once it would stop.
+// The host owns the resulting list and publishes it back, so the strip above
+// the box always shows what is still pending; `Withdraw` hands the text back
+// to the buffer. The buffer itself is owned by `App` — that is what lets a stop
+// or a withdrawal refill it instead of losing what was queued.
 //
 // Typing a leading `/` token opens the Completion popup above the box — the
 // same fuzzy, best-first Commands + Skills list the TUI shows, fetched per
@@ -17,13 +27,19 @@ import type { CompletionItem } from "../types";
 // popup leaving the buffer intact; a committed, recognised token shows as a
 // Command chip; `Shift+Enter` still inserts a newline; `Enter` with the popup
 // closed submits. On submit the effect-mapped Commands (the shared
-// INTERCEPTED_COMMANDS set) fire their GUI actions instead of starting a
-// model turn.
+// INTERCEPTED_COMMANDS set) fire their GUI actions instead of starting a model
+// turn — while a turn runs, the buffer is model text and no Command is
+// intercepted.
 
 export function InputBox({
   running,
+  text,
+  onChange,
   onSend,
+  onFollowUp,
   onStop,
+  pending,
+  onWithdraw,
   disabled,
   onNewSession,
   onCompact,
@@ -32,8 +48,17 @@ export function InputBox({
   onHelp,
 }: {
   running: boolean;
+  /** The composer buffer, owned by `App` so a withdrawal can refill it. */
+  text: string;
+  onChange: (text: string) => void;
+  /** Submit: starts a prompt when idle, queues a steering message when not. */
   onSend: (text: string) => void;
+  /** Queue a follow-up for the running turn (answered once it would stop). */
+  onFollowUp: (text: string) => void;
   onStop: () => void;
+  /** Text queued and not yet delivered, as the host last published it. */
+  pending: PendingMessages;
+  onWithdraw: () => void;
   disabled: boolean;
   onNewSession: () => void;
   onCompact: () => void;
@@ -41,7 +66,6 @@ export function InputBox({
   onExit: () => void;
   onHelp: () => void;
 }) {
-  const [text, setText] = useState("");
   const [candidates, setCandidates] = useState<CompletionItem[]>([]);
   const [dismissedToken, setDismissedToken] = useState<string | null>(null);
   const [selectedValue, setSelectedValue] = useState<string | null>(null);
@@ -117,21 +141,24 @@ export function InputBox({
   }, [running, disabled]);
 
   const reset = useCallback(() => {
-    setText("");
+    onChange("");
     setCandidates([]);
     setSelectedValue(null);
     setDismissedToken(null);
-  }, []);
+  }, [onChange]);
 
   // Commit the selected candidate into the buffer with a trailing space,
   // without submitting, so an argument can follow. Only fires while the popup
   // is open (the buffer is exactly the token), so any trailing text is empty.
-  const commit = useCallback((item: CompletionItem) => {
-    setText(`${item.value} `);
-    setSelectedValue(null);
-    setDismissedToken(null);
-    requestAnimationFrame(() => ref.current?.focus());
-  }, []);
+  const commit = useCallback(
+    (item: CompletionItem) => {
+      onChange(`${item.value} `);
+      setSelectedValue(null);
+      setDismissedToken(null);
+      requestAnimationFrame(() => ref.current?.focus());
+    },
+    [onChange],
+  );
 
   function move(delta: number): void {
     if (candidates.length === 0) return;
@@ -146,12 +173,23 @@ export function InputBox({
     }
   }
 
-  function submit(): void {
+  function submit(mode: "send" | "follow-up"): void {
     const value = text.trim();
-    if (!value || running || disabled) return;
+    if (!value || disabled) return;
+    if (mode === "follow-up") {
+      if (running) onFollowUp(value);
+      return;
+    }
+    // While a turn runs the buffer is model text: `App` routes it to `steer`
+    // instead of the single-flight prompt rejection, and no Command is
+    // intercepted (a `/new` mid-turn would only error).
+    if (running) {
+      onSend(value);
+      return;
+    }
     const command = value.split(/\s+/)[0].toLowerCase();
-    reset();
     if (INTERCEPTED_COMMANDS.has(command)) {
+      reset();
       if (command === "/new") onNewSession();
       else if (command === "/compact") onCompact();
       else if (command === "/usage") onUsage();
@@ -159,6 +197,8 @@ export function InputBox({
       else onHelp();
       return;
     }
+    // The buffer is cleared by `App` once the host accepted the text, so a
+    // rejected submit (a full queue, a disposed host) keeps it here.
     onSend(value);
   }
 
@@ -190,9 +230,13 @@ export function InputBox({
     }
     if (e.key === "Enter" && !composing) {
       e.preventDefault();
-      submit();
+      // Cmd/Ctrl+Enter queues a follow-up: the second running-state affordance
+      // next to plain Enter's steering message.
+      submit(e.metaKey || e.ctrlKey ? "follow-up" : "send");
     }
   }
+
+  const queued = queuedEntries(pending);
 
   return (
     <div className="relative shrink-0 border-t border-slate-200 bg-white px-4 py-3">
@@ -215,6 +259,43 @@ export function InputBox({
                     {item.description}
                   </span>
                 </button>
+              </li>
+            ))}
+          </ul>
+        </div>
+      ) : null}
+      {queued.length > 0 ? (
+        <div className="mx-auto mb-2 max-w-3xl rounded-lg border border-slate-200 bg-slate-50 px-3 py-2">
+          <div className="flex items-center justify-between gap-2 pb-1">
+            <span className="text-xs font-medium text-slate-600">
+              Queued ({queued.length})
+            </span>
+            <button
+              type="button"
+              onClick={onWithdraw}
+              className="text-xs font-medium text-indigo-700 underline hover:text-indigo-500"
+            >
+              Withdraw
+            </button>
+          </div>
+          <ul aria-label="Queued messages" className="space-y-1">
+            {queued.map((entry, index) => (
+              <li
+                key={`${entry.kind}-${index}`}
+                className="flex items-baseline gap-2 text-xs text-slate-700"
+              >
+                <span
+                  className={`shrink-0 rounded px-1 py-0.5 font-mono text-[10px] ring-1 ring-inset ${
+                    entry.kind === "steer"
+                      ? "bg-indigo-50 text-indigo-700 ring-indigo-200"
+                      : "bg-amber-50 text-amber-700 ring-amber-200"
+                  }`}
+                >
+                  {entry.kind}
+                </span>
+                <span className="min-w-0 flex-1 whitespace-pre-wrap break-words">
+                  {entry.text}
+                </span>
               </li>
             ))}
           </ul>
@@ -247,27 +328,51 @@ export function InputBox({
           <textarea
             ref={ref}
             value={text}
-            onChange={(e) => setText(e.target.value)}
+            onChange={(e) => onChange(e.target.value)}
             onScroll={onScroll}
             onKeyDown={onKeyDown}
             rows={1}
-            placeholder="Type a prompt… (/ for commands, Enter to send, Shift+Enter for a newline)"
+            placeholder={
+              running
+                ? "Type to steer the running turn… (Enter to steer, Cmd+Enter to queue a follow-up)"
+                : "Type a prompt… (/ for commands, Enter to send, Shift+Enter for a newline)"
+            }
             disabled={disabled}
             className="relative z-10 block max-h-48 min-h-10 w-full resize-none overflow-y-auto bg-transparent px-3 py-2 font-mono text-sm leading-relaxed text-transparent caret-slate-800 shadow-sm outline-none placeholder:font-sans placeholder:text-slate-400 disabled:opacity-50"
           />
         </div>
         {running ? (
-          <button
-            type="button"
-            onClick={onStop}
-            className="rounded-lg border border-red-200 bg-red-50 px-4 py-2 text-sm font-medium text-red-700 hover:bg-red-100"
-          >
-            Stop
-          </button>
+          <>
+            <button
+              type="button"
+              onClick={() => submit("follow-up")}
+              disabled={!text.trim()}
+              title="Queue a follow-up: answered once the agent would stop, in the same turn"
+              className="rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm font-medium text-slate-700 shadow-sm hover:bg-slate-50 disabled:opacity-40"
+            >
+              Follow-up
+            </button>
+            <button
+              type="button"
+              onClick={() => submit("send")}
+              disabled={!text.trim()}
+              title="Steer: delivered before the model's next request"
+              className="rounded-lg bg-indigo-600 px-4 py-2 text-sm font-medium text-white shadow-sm hover:bg-indigo-500 disabled:opacity-40"
+            >
+              Steer
+            </button>
+            <button
+              type="button"
+              onClick={onStop}
+              className="rounded-lg border border-red-200 bg-red-50 px-4 py-2 text-sm font-medium text-red-700 hover:bg-red-100"
+            >
+              Stop
+            </button>
+          </>
         ) : (
           <button
             type="button"
-            onClick={submit}
+            onClick={() => submit("send")}
             disabled={disabled || !text.trim()}
             className="rounded-lg bg-indigo-600 px-4 py-2 text-sm font-medium text-white shadow-sm hover:bg-indigo-500 disabled:opacity-40"
           >

@@ -122,3 +122,22 @@ export type GuiSettings = {
   cache: boolean | null;
   api_key: string | null;
 };
+
+/** The pending-input list (mirrors the Rust `PendingMessages`): text queued
+ *  through `steer` / `follow_up` that has not been delivered yet. The host owns
+ *  the list — the SDK has no peek API — and prunes it as each entry reaches
+ *  history. */
+export type PendingMessages = {
+  /** Queued steering messages, in push order. */
+  steering: string[];
+  /** Queued follow-ups, in push order (including demoted steering). */
+  follow_up: string[];
+};
+
+/** One event on the queue channel: the whole pending list, replaced wholesale
+ *  on every change (a queue, a withdrawal, a delivery, a session swap). */
+export type GuiQueueEvent = {
+  kind: "queue";
+  steering: string[];
+  follow_up: string[];
+};

@@ -35,12 +35,12 @@ cargo workspace，八个 crate，唯一二进制 `slimcode`：
 | --- | --- | --- | --- |
 | `crates/ai` | `slimcode-ai` | LLM 层：`Message`（wire 消息）/ `Provider` / `ToolSpec` / `Delta` / `FinishReason` / `CancelToken` / `TokenUsage` / wire 模型 | 无 slimcode 依赖 |
 | `crates/core` | `slimcode-core` | agent 运行时：`AgentEvent` / `AgentRunner`（借用式 per-run 值：tools/cfg/`&ProviderConfig`/cancel/事件订阅，`run(provider, system, messages)`，ADR-0015 加可选 hook 字段）/ `AgentMessage`(+`to_llm`) / `convert` / `Tool{spec,run}` / `RunConfig` / `StopReason` | → ai |
-| `crates/app` | `slimcode-app` | 前端无关应用层：`DisplayItem` / `map_event` / `Renderer` / `usage_summary` / `ContextBuilder`→`Context{system,messages}` / compaction（token 估算 + 阈值 + 摘要执行）/ 会话与输入历史持久化 / skills / context_files / 八工具 / `run_turn` | → ai, core, commands |
+| `crates/app` | `slimcode-app` | 前端无关应用层：`DisplayItem` / `map_event` / `Renderer` / `usage_summary` / `ContextBuilder`→`Context{system,messages}` / compaction（token 估算 + 阈值 + 摘要执行）/ 会话与输入历史持久化 / skills / context_files / 八工具 / `run_turn` / follow-up 策略（`FollowUpQueue` + `follow_up_when_stopped`） | → ai, core, commands |
 | `crates/commands` | `slimcode-commands` | `/` 命令注册表 + fuzzy 预测（纯数据 + 纯函数，无 I/O） | 无 |
 | `crates/tui` | `slimcode-tui` | 终端图形库：`RenderItem` / `Effect` / `App`(new/apply/draw/handle_key) / `run(terminal, app, handler)` / `UiHandler` / 组件（theme/markdown/toolcall/footer/text/git） | **无 slimcode 依赖** |
 | `crates/cli` | `slimcode` | 唯一二进制 = 总入口，SDK 之上的薄壳（ADR-0022）：argv / 模式选择（one-shot 文本 vs 交互 TUI）/ 终端生命周期 / 配置解析（启动时冻结）/ `/` 命令语义 / 输入历史 / 会话 picker 列表 / 显示适配（`TextRenderer` / `TuiAdapter`）/ 会话对象管理（创建、切换、dispose `AgentSession`）/ 补全与文案 | → 全部（含 sdk） |
-| `crates/sdk` | `slimcode-sdk` | 可嵌入 SDK：`create_agent_session(AgentSessionOptions)` → `AgentSession`（`prompt` 同步单飞回合 / `compact_now` 回合外强制压缩 / `subscribe`→Unsubscribe / `abort` 跨线程取消且不等会话锁 / `dispose` 拒绝后续 prompt、取消在途回合并清空监听器 / `messages` / `session_id` / `title` / `usage`）+ `SdkEvent`（Display / Message / TurnFinished / Compacted，回合结束事件在会话状态回填后送达，监听器读到的是本回合结果）；选项可 pin home（`with_home`）、按 id 续会（`with_session_id`），默认八工具绑定会话自己的 `CancelToken`（可取消）；持久化单回合 prompt 复用共享 `run_turn_with_hooks`，会话落为现有 JSONL 日志；CLI 两端都消费它（ADR-0021 / ADR-0022） | → app |
-| `crates/ffi` | `slimcode-ffi` | FFI 模块（ADR-0023）：把 SDK 暴露为纯 C ABI 的 `cdylib` + `rlib`（不透明句柄；选项走一个 JSON 对象、事件走扁平 JSON 串；失败 = `NULL`/`-1` + thread-local `last_error`，panic 一律转错误码；返回串由 `free_string` 释放；契约载体是手写头文件 `include/slimcode.h`）。全套 13 个符号已落地（会话 / 事件 / 状态 / 生命周期 / 压缩），验收证据是 `crates/ffi/demo/` 的零依赖 Node demo；详见下文「crates/ffi 纯 C ABI」 | → sdk |
+| `crates/sdk` | `slimcode-sdk` | 可嵌入 SDK：`create_agent_session(AgentSessionOptions)` → `AgentSession`（`prompt` 同步单飞回合 / `compact_now` 回合外强制压缩 / `subscribe`→Unsubscribe / `abort` 跨线程取消且不等会话锁 / `steer` 跨线程为在途回合并入一条用户消息（下一次 provider 请求或 would-stop 边界送达，进 history / JSONL / `SdkEvent::Message`；队列有界 64，满则显式 `Err`；回合结束时仍未被任何请求取走的 steer 降级进 follow-up 队列） / `follow_up` 跨线程排队一条 follow-up：只在 would-stop 边界被 app 的 `follow_up_when_stopped` 消费，同一回合多跑一次迭代（不进当前请求、不新开回合；同样有界 64、满则 `Err`） / `clear_pending() -> PendingMessages`（一次抽空两个队列并按 push 顺序交还 `steering` / `follow_up`；回合结束时降级的 steer 报在 `follow_up` 下；抽走的文本永不再送达；空对返回空 vec） / `dispose` 先清空两个队列再拒绝后续 `steer` / `follow_up` / `prompt`（一律 `session is disposed`）、取消在途回合并清空监听器 / `messages` / `session_id` / `title` / `usage`）+ `SdkEvent`（Display / Message / TurnFinished / Compacted，回合结束事件在会话状态回填后送达，监听器读到的是本回合结果）；选项可 pin home（`with_home`）、按 id 续会（`with_session_id`），默认八工具绑定会话自己的 `CancelToken`（可取消）；持久化单回合 prompt 复用共享 `run_turn_with_hooks`，会话落为现有 JSONL 日志；CLI 两端都消费它（ADR-0021 / ADR-0022） | → app |
+| `crates/ffi` | `slimcode-ffi` | FFI 模块（ADR-0023）：把 SDK 暴露为纯 C ABI 的 `cdylib` + `rlib`（不透明句柄；选项走一个 JSON 对象、事件走扁平 JSON 串；失败 = `NULL`/`-1` + thread-local `last_error`，panic 一律转错误码；返回串由 `free_string` 释放；契约载体是手写头文件 `include/slimcode.h`）。全套 16 个符号已落地（会话 / 事件 / 状态 / 生命周期 / 压缩 / 排队用户输入 steer + follow_up + clear_pending），验收证据是 `crates/ffi/demo/` 的零依赖 Node demo；详见下文「crates/ffi 纯 C ABI」 | → sdk |
 
 重命名（ticket 01）：`crates/agent` → `crates/core`、`crates/common` → `crates/app`。关键依赖反转（ticket 02）：`Provider` trait 与 LLM `Message` 由 `ai` 拥有，`ai` 不再反向依赖运行时。
 
@@ -157,7 +157,7 @@ fold：`slimcode_core::todo` 的 `save` / `restore` / `replay`，经 `slimcode-a
 
 循环是一个值：`AgentRunner`（借用式 per-run：tools / `RunConfig` / `&ProviderConfig` / `CancelToken` / 事件订阅，
 `run(provider, system, messages)` 驱动，返回更新后的 history 与 stop reason；ADR-0011 D1，
-provider config seam 见 ADR-0016，扩展 seam 见下文「可移植 Engine 与七阶段管线」（ADR-0031，已取代 ADR-0015 的三钩子））。折入自 ticket 04 原型，决策：
+provider config seam 见 ADR-0016，扩展 seam 见下文「可移植 Engine 与八阶段管线」（ADR-0031，已取代 ADR-0015 的三钩子；八阶段见 ADR-0033））。折入自 ticket 04 原型，决策：
 
 - 循环：模型带 `tool_calls` 的响应 → 执行工具 → 追加 `role: tool` 结果 → 循环，直到模型不再调工具；
 - 停止：无 tool_calls → `Completed`；取消（ticket 07）→ `StopReason::Cancelled`——`CancelToken`（`Arc<AtomicBool>`，`new`/`cancel`/
@@ -189,7 +189,7 @@ provider config seam 见 ADR-0016，扩展 seam 见下文「可移植 Engine 与
   delta **不经过返回值**：provider 在收到时即时 push 进 `on_delta` sink（ADR-0019），runner 边转发
   `AgentEvent::Stream` 边累积同一份列表交给 `assemble`，因此只有一次投递、不会重复渲染。
 
-### 可移植 Engine 与七阶段管线（ADR-0031）
+### 可移植 Engine 与八阶段管线（ADR-0031 / ADR-0033）
 
 把 slimcode 的同步循环内核升级为**可移植的通用 agent 引擎**：循环骨架是唯一不可换的内核，负责
 一回合的默认维护（装配 context、调用 provider、追加结果、持久化）。产品行为按各自贴合的接缝
@@ -200,20 +200,49 @@ provider config seam 见 ADR-0016，扩展 seam 见下文「可移植 Engine 与
 「逻辑等效」为铁律——code preset 的外部可观测面逐字节不变，由工单 01 的等效性集成基线（两条
 `equivalence_baseline` 快照，sdk 与 app 各一）钉死。
 
-- **七阶段管线**（core `agent::PhaseHooks`）：`pre_turn / pre_chat / after_chat / pre_tool /
-  after_tool / post_iteration / after_turn`，穿过一份不可变 `RunSpec`（tools / `RunConfig` /
-  `ProviderConfig` / cancel / system）与一份可变 `RunState`（`messages` / `turn` / `iterations` /
-  `initial_message_count` / 类型化 `Extensions`）。流程控制：非工具相位回 `HookAction`（Continue /
-  Abort{reason}），`pre_tool` 每调用回 `ToolHookAction`（Execute / Skip{result} / Abort{reason}），
-  `after_tool`、`after_turn` 回 `Result<()>`（只改写、不否决）。`after_turn` 无论 Completed /
-  Cancelled / Abort 恒运行（错误路径除外），承接回滚 / 收尾 / 终态事件。**每个相位只在自身列表非空时
-  才迭代调用**——空 bundle 即逐字节回到管线前的循环（等效 gate 的真实机制：各相位对空 `Vec` 天然短路，
-  无需额外开关）。
+- **八阶段管线**（core `agent::PhaseHooks`）：`pre_turn / pre_chat / after_chat / pre_tool /
+  after_tool / post_iteration / before_stop / after_turn`，穿过一份不可变 `RunSpec`（tools /
+  `RunConfig` / `ProviderConfig` / cancel / system）与一份可变 `RunState`（`messages` / `turn` /
+  `iterations` / `initial_message_count` / 类型化 `Extensions`）。流程控制：`pre_turn` /
+  `pre_chat` / `before_stop` / `post_iteration` 回 `HookAction`（Continue / Abort{reason}），
+  `pre_tool` 每调用回 `ToolHookAction`（Execute / Skip{result} / Abort{reason}），`after_tool`、
+  `after_turn` 回 `Result<()>`（只改写、不否决）。`before_stop` 只在模型返回 `Stop`、循环本将结束时
+  跑一次——**按 would-stop 边界计**，所以一次 run 里 staged 续跑后还可再遇一个边界，而
+  cancel / error / 迭代上限 / 超时一次都不跑，**只有该相位 staged 了消息才续跑**，裸 Continue
+  视为 stop（防死循环的兜底）。`after_turn` 无论 Completed / Cancelled / Abort 恒运行（错误路径
+  除外），承接回滚 / 收尾 / 终态事件。**每个相位只在自身列表非空时才迭代调用**——空 bundle 即逐字节
+  回到管线前的循环（等效 gate 的真实机制：各相位对空 `Vec` 天然短路，无需额外开关）。
+- **staged user message 过 message sink**（ADR-0033 D2）：hook 不直接 push `RunState::messages`，而是
+  `stage_user_message` 暂存；内核在相位 hooks 跑完后按暂存顺序 flush——push 进 **Message history**，
+  同时发 `AgentEvent::Message`（usage 为 `None`）——于是 staged 消息与自然产生的消息走同一条 sink 进
+  `session.messages`、JSONL **Session log** 与 `SdkEvent::Message`，宿主、模型与日志三者一致。
 - **公开构造面**（app `engine::Engine`）：一次 build 选一个 `Preset`（`Code{skills,cwd,history}` = 默认
-  code bundle，即 SDK 装配的那套；`Custom(PhaseHooks)` = 自带 bundle，如 bot preset），注入 operands、
+  code bundle；`Custom(PhaseHooks)` = 自带 bundle，如 bot preset 或 SDK 的合并 bundle），注入 operands、
   `Tracer`、`RunConfig`（`with_tracer` / `with_run_config` / `with_preset`）。Engine 单回合一次性：借用
   operands 跑一次 `run_turn`（宿主像 SDK 那样 take/put 自己的 provider）。SDK 的每个回合都经此公共面
-  装配 code preset，使产品行为与任意外部宿主接线方式一致。`Tracer: None` + 空 bundle 即裸循环。
+  装配：code 默认 hooks + steering 的 `pre_chat` 适配器（下一次请求前 drain 队列）+ steering 的
+  `before_stop` 适配器（would-stop 时拾起最后一刻的 steer）+ follow-up 的 `before_stop` 适配器，以
+  `Preset::Custom` 跑——bundle 已不再等于 `Preset::Code`；`Preset::Code` 保留为对外宿主的「仅 code
+  默认」构造面，使产品行为与任意外部宿主接线方式一致。`Tracer: None` + 空 bundle 即裸循环。
+- **follow-up 策略归 app**（app `follow_up`，ADR-0033 D3/D4/D7）：`FollowUpQueue` 就是 core 的有界
+  `UserMessageQueue` 换了个领域名；`follow_up_when_stopped(queue)` 是一个 `before_stop` 相位 hook，按 push
+  顺序 stage 队列里的全部条目。它排在 steering 的 `before_stop` 适配器**之后**，所以同一停边界上两个队列
+  都有货时**先 steering 后 follow-up**，只多一次 provider 请求；队列空则什么也不 stage，内核自己停（兜底）。
+  策略在 app 层意味着 bot 宿主可自行组合或替换，SDK 只负责接线。同一处还有 D7 的**降级**：一趟回合结束
+  （Completed / Cancelled / provider 报错都算）时，仍未进过任何 provider 请求的 steer 由 SDK 私有助手
+  `demote_leftover_steering` 搬进 follow-up 队列（`UserMessageQueue::move_front_into`，追加在已有条目
+  之后；装不下的留在 steering 队列，下次 `pre_chat` 照常送达，绝不丢弃）——它错过了它针对的那趟回合，
+  再当 steering 用就会挡在下个 prompt 的首个请求前面。无回合运行时的 `steer` 不降级。
+- **pending 队列的生命周期**（ADR-0033 D5/D7，工单 04）：`steer` / `follow_up` 共用一条有界队列契约——
+  core `UserMessageQueue`，容量固定为导出的 `USER_MESSAGE_QUEUE_CAPACITY = 64`，满了就返回显式 `Err` 并点名
+  容量（绝不丢弃），每个边界一律全量 drain，没有 per-message 策略或 queue mode。`AgentSession::clear_pending()`
+  一次抽空两个队列，返回 `PendingMessages { steering, follow_up }`（各自 push 顺序；D7 降级的 steer 归在
+  `follow_up`；两个队列都空时返回空 vec），撤走的文本永不送达——这是文本未送达就离开系统的显式出口，另一个是
+  `dispose`。`dispose` 先置 disposed 再清空两个队列、拒绝之后的 `steer` / `follow_up` / `prompt`（统一
+  `"session is disposed"`）、取消在途回合并清空监听器；disposed 是 `Inner` 之外的原子旗标（`steer` /
+  `follow_up` 因此不必等回合的 take/put 锁），但只在会话锁内翻转，使 `prompt` 的「检查旗标 + reset cancel」
+  与 dispose 的「置位 + cancel」不会交错；dispose 幂等且任意线程可调。回合因取消或 provider 报错结束时**不清**
+  队列：残余 steer 降级进 follow-up（D7），由下一回合在自己的 would-stop 边界送达。
 - **护栏与回滚游标**（ticket 08）：`RunConfig` 两个**可选**字段 `max_iterations: Option<usize>` 与
   `timeout: Option<Duration>`，默认 `None`（code 型不设上限）。设了就在**回合边界受控停止**并给可区分的
   `StopReason::MaxIterations` / `StopReason::Timeout`（超时像取消一样只在边界兑现、不打断在途请求）。
@@ -473,9 +502,10 @@ CLI 拥有进程与应用生命周期；本 crate 拥有纯 `App` 状态机与�
 
   `on_effect` 在 UI 线程回答 reducer 的每个意图；`ControlFlow` 是 crate 自有的
   `Continue` / `Submit(Prompt)` / `Quit`（std 的 `ControlFlow` 载不了“请库跑一轮”），
-  `Submit` 让**库**把该 turn 放到 worker 线程上跑 `submit`；`cancel` 由帧循环在 Esc 时
-  调用，所以 `submit`/`cancel` 取 `&self`（`Sync`，turn 期间从 UI 线程与 worker 并发可达；
-  CLI 用互斥量满足它）。库负责通道、`event::poll(80ms)` 帧定时器、排空、`draw`、
+  `Submit` 让**库**把该 turn 放到 worker 线程上跑 `submit`；`cancel` / `steer` /
+  `follow_up` / `withdraw_pending` 由帧循环在 turn **运行中**调用（Esc / Enter /
+  Alt+Enter / Esc 收尾），所以这几个方法都取 `&self`（`Sync`，turn 期间从 UI 线程与
+  worker 并发可达；CLI 用互斥量满足它）。库负责通道、`event::poll(80ms)` 帧定时器、排空、`draw`、
   `app.tick()` 与 scoped worker；raw mode / alternate screen / 鼠标订阅 / 终端标题 / panic hook /
   退出码全在 CLI（鼠标滚轮：ADR-0017）。
 - **`/` 补全来自注入的 provider（ADR-0014 D3）**：reducer 每次按键刷新弹框，但候选池
@@ -542,10 +572,11 @@ CLI 拥有进程与应用生命周期；本 crate 拥有纯 `App` 状态机与�
   `status`（`cwd` / `session_id` / `branch` / `usage: FooterUsage` / `context: Option<ContextUsage>` / `running` /
   `spinner_frame`）、注入的 `completions` provider、全局 `tool_output_expanded`、
   `version`。`handle_key` / `handle_key_running` / `handle_mouse` / `tick()`（推进 spinner 帧、递减滚动条
-  淡出计数）是纯 reducer；`Effect` 只有六个变体——`SubmitPrompt(Prompt)`（打字的 prompt
+  淡出计数）是纯 reducer；`Effect` 只有八个变体——`SubmitPrompt(Prompt)`（打字的 prompt
   或 recall 重跑，`Prompt.record` 决定是否写输入历史）、`Command { name, arg }`、
   `LoadSession { id }`（picker 回车选中行）、`Quit` /
-  `QuitAfterTurn` / `CancelRunning`——**reducer 不解析命令语义**：`/` 开头的输入原样变成
+  `QuitAfterTurn` / `CancelRunning`、`Steer(String)` / `FollowUp(String)`（turn 运行中的
+  Enter / Alt+Enter，ADR-0033 D1/D3/D4）——**reducer 不解析命令语义**：`/` 开头的输入原样变成
   `Command`，含义（`/help` / `/new` / `/session` / `/usage` / `/history` /
   `/skills` / `/install-skill` / `/exit` / `/!!` / `/!N` / skill 触发 / 未知命令）全由
   CLI 在 `on_effect` 里决定（ADR-0013 D3）。`draw` 用 ratatui `TestBackend` 做帧缓冲测试
@@ -581,17 +612,30 @@ CLI 拥有进程与应用生命周期；本 crate 拥有纯 `App` 状态机与�
   CLI 每条 assistant 消息以 `RenderItem::Usage` 喂入（换算与 context 估算都在 CLI 侧），
   启动/`/new` 为 `0%/200k`、载入会话按恢复历史估算。运行中把 `⠋ Working...`
   （braille 帧、80ms 一帧）嵌入输入框上边框左侧，整行用运行色（borderAccent 青）渲染，
+  其后跟一句运行中的按键提示（`Enter steer · Alt+Enter follow-up · Esc abort`，
+  `RUNNING_HINT`；宽度不足时只留短状态），所以中途可用的手势恰好在其可用时可见；
   空闲恢复纯 `─` 上边框（不再占独立状态行）。
 - **worker-thread turn runner（ADR-0006 D6/D6a，ADR-0013 D2）**：`run` 在提交一轮时建
   `mpsc::channel::<RenderItem>()`，用 `thread::scope` 起 worker 跑
   `handler.submit(prompt, &mut emit)`（`emit` 就是往通道 send 的闭包）；UI 线程留帧循环
   `event::poll(80ms)` 当帧定时器，poll 事件 + 排空通道（`app.apply`）+ `draw` +
-  `app.tick()`，spinner 因此边 HTTP 等待边动画。运行中：裸 `Esc` → `handler.cancel()`
-  （CLI 持有 `Arc<AgentSession>`，`submit` 开头由 SDK 重置 cancel；`TuiSession::cancel` 只调
+  `app.tick()`，spinner 因此边 HTTP 等待边动画。运行中的按键走
+  `handle_key_running` + `apply_running_effect`（副作用单独一个函数，无终端也能单测）：
+  输入框**保持可编辑**，`Enter` → `handler.steer()`（并发 `prompt` 会被 SDK 拒绝，所以
+  “运行中提交”就等于 steer），`Alt+Enter` → `handler.follow_up()`（app 层 would-stop
+  钩子在同一回合内作答）；被接受后才在 transcript 里落一行 dim 斜体的
+  `queued steering: …` / `queued follow-up: …`，送达时该行原位变成普通用户消息块；
+  队列满则在 transcript 落一行错误并**把文本还给输入框**（`App::restore_input`），绝不
+  静默丢字。`Shift+Enter` / `Ctrl+J` 换行，`↑`/`↓`/`Tab`/翻页键保持闲置语义（历史
+  recall、`/` 补全、翻 transcript 只在闲置时有效），`/` 开头的输入运行中被拒绝并给出
+  一行说明（命令语义只属于闲置态，`/help` 原样发给模型更糟）。裸 `Esc` →
+  `handler.cancel()` 后立刻 `handler.withdraw_pending()`（`clear_pending()` 一次抽空两个
+  队列）：抽回的文本按队列顺序还给输入框、`queued …` 行随之消失（CLI 持有
+  `Arc<AgentSession>`，`submit` 开头由 SDK 重置 cancel；`TuiSession::cancel` 只调
   `abort()`，worker 在下一 runner 边界 /
   下个 socket chunk 中止在途请求，并杀掉 bash 子进程组；以 `StopReason::Cancelled` 静默
-  结束、已流式内容保留、不进历史）；Ctrl+C / Ctrl+D → `Effect::QuitAfterTurn`，其它按键
-  忽略。**鼠标事件在两条路径上都转发给 `app.handle_mouse`**（空闲态主循环 + 运行中轮询
+  结束、已流式内容保留、不进历史）；Ctrl+C / Ctrl+D → `Effect::QuitAfterTurn`，其余
+  编辑键只进输入框。**鼠标事件在两条路径上都转发给 `app.handle_mouse`**（空闲态主循环 + 运行中轮询
   循环），所以运行中照常滚 transcript（3 行/格、滚动条淡出、上滚停跟随且新流式内容
   不把视口拽回底部），而滚轮既不会取消这一轮也不会成为输入（不产生 Effect）；运行中 `Esc` 取消、Ctrl+C/Ctrl+D
   标记退出后仍不变（ADR-0017 D1/D4/D6）。`handle.is_finished()` 门控 join，任何路径都先 join 再让 worker 归还会话
@@ -601,10 +645,19 @@ CLI 拥有进程与应用生命周期；本 crate 拥有纯 `App` 状态机与�
   用 `append_closing` 追加一条带 `stop_reason`（`error`/`aborted`，写在记录信封）与短文本
   的 assistant 消息收尾，保证日志不悬在工具批次上；一轮在首个 assistant 前失败则不产生
   任何文件。`submit` 返回 `Err` 时库把它渲染成一行错误（SDK 已先关好日志）。
+- **注入消息的回放诚实性（ADR-0033 D6）**：steering / follow-up 送达后就是一条普通用户
+  消息（同时进 history、JSONL 日志与 `SdkEvent::Message`），不带任何 tag 或 metadata。
+  TUI 因此只做一件事：把自己排队的那行 `queued …` 在送达时**原位**换成普通用户块
+  （`RenderItem::UserPrompt`，与打字 prompt 同一渲染）。**会话重放（picker 载入 /
+  `/session`）无法区分注入的用户消息与用户亲手输入的 prompt**——两者在日志里逐字相同，
+  TUI 不假装能区分（pi 有同样的限制）。
 - **测试 seam**：决定逻辑都在 `app` 纯 core 与 `footer`/`git` 纯函数里（帧缓冲测试、
-  纯单测）；`run` 只有原始 I/O + 通道搬移。CLI 侧有 handler 测试（脚本化 provider +
+  纯单测）；`run` 只有原始 I/O + 通道搬移，但运行中的按键副作用单列成
+  `apply_running_effect`，用一个记录调用的假 handler 在无终端下断言（Enter → steer、
+  Alt+Enter → follow-up、Esc → cancel + withdraw 回输入框、队列满 → 错误行 + 文本回填）。
+  CLI 侧有 handler 测试（脚本化 provider +
   记录 emit 的闭包：命令语义、skill 解析、重跑、会话落盘、失败收尾、并发拒绝、cancel
-  重置）与表驱动适配器测试（覆盖每个 `DisplayItem` 变体，含被丢弃的 `Turn`/`Stop`）；
+  重置、运行中 steer / follow-up 进入下一次请求、中止抽回不再送达、队列满报容量）与表驱动适配器测试（覆盖每个 `DisplayItem` 变体，含被丢弃的 `Turn`/`Stop`）；
   tmux 冒烟在 `crates/cli/tests/tui_smoke.rs`（无 tmux 自动跳过）：`Tmux::new()` 给
   `new-session` 显式传 `bash --noprofile --norc -i`，不继承 `~/.tmux.conf` 的
   `default-shell` / `default-command`（登录 zsh 拿不到 history lock 时会吞掉注入按键）；
@@ -712,16 +765,17 @@ core crate 的 `core` 模块 `pub use session::{Message, Role, ToolCall}`，CLI 
 
 契约载体是手写头文件 `crates/ffi/include/slimcode.h`：符号与签名、返回码、字符串所有权、
 thread-local 错误、线程语义与 ABI 版本（当前 1；只有不兼容的签名 / 返回码 / 所有权变化才升版本，
-新增符号与可选 JSON 字段是加法）。`tests/abi_contract.rs::the_abi_is_exactly_the_spec_symbol_set`
+新增符号与可选 JSON 字段是加法）——ticket 05 的 `steer` / `follow_up` / `clear_pending` 就是这
+么加进来的：三个新符号，原有 13 个一字未改，版本仍是 1。`tests/abi_contract.rs::the_abi_is_exactly_the_spec_symbol_set`
 断言头文件声明的符号、测试里 `ABI_SYMBOLS` 记录的 ABI 清单（转抄自 spec 的符号表）与
 `src/**/*.rs` 里定义的 `slimcode_*` 符号三者相等，头文件不会与实现漂移。
 
 模块（`src/`）：`error.rs` thread-local `last_error`；`handle.rs` 进程级句柄注册表
 （`Arc<SessionHandle>`，指针作 key）与 per-handle 事件队列（`Mutex<VecDeque>` + `Condvar`）；
 `options.rs` 选项 JSON → `AgentSessionOptions`；`wire.rs` `SdkEvent` → 扁平 wire JSON 的穷尽映射；
-`abi/{session,events,lifecycle,state,compact}.rs` 五个文件按符号分组。
+`abi/{session,events,lifecycle,state,compact,steering}.rs` 六个文件按符号分组。
 
-#### 符号表（ABI version 1，共 13 个）
+#### 符号表（ABI version 1，共 16 个）
 
 | 符号 | 返回 | 语义与所有权 |
 | --- | --- | --- |
@@ -736,8 +790,36 @@ thread-local 错误、线程语义与 ABI 版本（当前 1；只有不兼容的
 | `slimcode_session_title(session)` | `char*` | 推断出的标题；无标题 = 空串（从不是 `NULL`）；释放同上 |
 | `slimcode_session_usage_json(session)` | `char*` | 累计 token 用量的 JSON 对象（与 `usage` 事件载荷同形）；释放同上 |
 | `slimcode_session_messages_json(session)` | `char*` | 历史 `AgentMessage` 的 JSON 数组（会话日志形状）；释放同上 |
+| `slimcode_session_steer(session, text)` | `int32_t` | 排队一条 steering 消息：`0` 已接受 / `-1` + `last_error`（句柄无效 / 已 dispose、`text` 为 `NULL` 或非 UTF-8、队列满并点名容量 64）；任意线程可调、不等会话锁 |
+| `slimcode_session_follow_up(session, text)` | `int32_t` | 排队一条 follow-up 消息：返回码与失败面同上；同一回合多跑一次迭代，不伪造第二个回合 |
+| `slimcode_session_clear_pending(session)` | `char*` | 撤回未交付的条目：成功 = `{"steering":[…],"follow_up":[…]}`（释放同上，两数组总在、各按 push 顺序）；`NULL` + `last_error` = 句柄无效；撤回的东西永不交付 |
 | `slimcode_last_error()` | `const char*` | 本线程最近一次错误，或 `NULL`；库所有、**不可** `free_string`。规则只写一次：每个可失败入口进入时清空旧消息、失败时设置新消息，从不碰它的是 `slimcode_abi_version` / `slimcode_session_abort` / `slimcode_session_dispose` / `slimcode_last_error` / `slimcode_free_string`，所以指针在同线程下一次**会更新它的**调用前有效（要留就自己拷贝） |
 | `slimcode_free_string(s)` | `void` | 释放库返回的字符串；`NULL` = no-op；不得传 `last_error` 的指针、不得二次释放 |
+
+#### 排队用户输入：steering / follow-up / 撤回（ticket 05）
+
+`prompt` 按句柄单飞，但人往往在回合跑着的时候还想补一句话。三条符号把 SDK 的排队用户输入
+（ADR-0033）暴露给非 Rust 宿主，两个队列都按 64 条封顶、边界全量 drain：
+
+- **`steer`**（steering 消息）：在模型下一次请求前作为普通用户消息进历史；如果 agent 已经在收尾，
+  则在 would-stop 边界被取走，所以最后一刻敲的话不会搁浅。在途的 provider 请求与工具调用不会被打断。
+  没有回合运行时排队，它会跟在下一个 `prompt` 之后进入那一回合的首次请求。
+- **`follow_up`**（follow-up 消息）：只在 agent 本来要停下时消费，让同一回合多跑一次迭代——
+  没有新 `prompt`，也没有第二个 `turn_finished`。prompt 之前排队，就在那次回合的首个回答之后回答。
+- **`clear_pending`**：一次抽干两个队列并把文本交回宿主（`{"steering":[…],"follow_up":[…]}`, 
+  各按 push 顺序；上一回合结束时被降级的 steering 会在 `follow_up` 里），宿主可以塞回输入框。
+  撤回的东西**永不**交付：在途请求与已进历史的消息不受影响，所以回合跑着的时候也能撤回。
+
+三条都可以在 `prompt` 阻塞于 provider / 工具时从任意线程调用（只碰共享队列，不等会话锁）。队列满
+是显式错误并点名容量（`64`），文本不会静默丢失；唯一的丢弃路径是 `dispose`，它按 teardown 语义
+清空两个队列并让之后的 `steer` / `follow_up` 返回 disposed 错误。
+
+**重放诚实性**：交付的 steering / follow-up 就是**普通用户消息**——同一个 `message` 事件、
+同一个 `messages_json` 条目、同一条 JSONL 记录，**没有任何 tag 或 metadata**。因此重放（续会、
+`messages_json`、会话日志）**无法**区分注入的用户消息与用户手敲的 prompt；这是 pi 同样的已知限制，
+文档如实写下而不是假装能区分。需要区分时只能由宿主自己记。本 ABI 也**没有**队列状态事件：
+待交付内容只能靠 `clear_pending` 的返回观察（SDK / FFI 层都没有队列事件；GUI 宿主自己定义了
+`queue` wire 事件镜像待交付列表，见下文 GUI 一节）。
 
 #### 选项 JSON（`slimcode_session_create`）
 
@@ -784,6 +866,8 @@ thread-local 错误、线程语义与 ABI 版本（当前 1；只有不兼容的
 - `message.message` 用会话日志的 `AgentMessage` 形状（`{"kind":"llm",…}` /
   `{"kind":"compact_summary",…}`），因此队列、`messages_json` 与 JSONL 会话日志可以共用一个
   解码器；用户 prompt 与工具结果的 `usage` 为 `null`，assistant 回复带本请求的 usage；
+- 交付的 steering / follow-up 消息就是普通的用户 `message` 事件（见上文「排队用户输入」），
+  **没有**标记字段，看上去与手敲的 prompt 一模一样——重放区分不出二者；
 - `usage.usage` 是 `TokenUsage` 的 serde 序列化：端点没报 `prompt_tokens_details` 时该字段是
   `null`（**不**归一化零对象），读的时候要防御；
 - 一个纯文本回合的顺序：用户 `message` → `turn` → 流式 `reasoning`/`text` → assistant `message`
@@ -803,7 +887,7 @@ thread-local 错误、线程语义与 ABI 版本（当前 1；只有不兼容的
   **不可** `free_string`，在同线程下一次**会更新它的**调用前有效（要留就自己拷贝），
   跨线程互不可见（新线程从空开始）；
 - 库返回的每个字符串（`session_id` / `title` / `usage_json` / `messages_json` / `next_event` /
-  `compact_now`）都由库分配，宿主用 `slimcode_free_string` 释放恰好一次；`free_string(NULL)` 是 no-op。
+  `compact_now` / `clear_pending`）都由库分配，宿主用 `slimcode_free_string` 释放恰好一次；`free_string(NULL)` 是 no-op。
   每个返回串都是 UTF-8：内部 NUL 字节无法存在于 C 字符串，会被转义成两个字符 `\0`（反斜杠 + 零），
   不截断、不丢载荷；
 - `next_event` 的两种 `NULL` 靠 `last_error` 区分：超时 / `timeout_ms: 0` 空轮询 / 已阻塞时
@@ -814,6 +898,7 @@ thread-local 错误、线程语义与 ABI 版本（当前 1；只有不兼容的
 - 每个**可能失败**的 `extern "C"` 函数体跑在 `catch_unwind` 里：panic 转成错误码，绝不跨 ABI unwind（唯一例外是只加载常量的 `slimcode_abi_version`）；
 - 线程语义：`create` / 只读访问器 / `prompt` / `compact_now` / `dispose` 任意线程可调；`prompt` 与
   `compact_now` 按句柄单飞（对方在跑时第二个调用立即失败，带 `"a turn is already running"`）；
+  `steer` / `follow_up` / `clear_pending` 也只碰共享队列、不等会话锁，回合跑着时任意线程可调；
   `abort` 任意线程、任意时刻（含 `prompt` 阻塞在 provider / 工具里时）只碰取消令牌、不等会话锁；
   `next_event` 故意阻塞调用线程——C 侧永不回调进宿主语言，所以宿主自己决定 pump 放在哪个线程；
 - 句柄：一个句柄一个会话（`create` 的选项里只有 `session_id` 续会，没有多会话管理）；`dispose`
@@ -838,12 +923,14 @@ bash crates/ffi/demo/run.sh
 
 - `node/smoke.mjs`（10 项检查）：ABI 版本、选项 JSON 创建、只读访问器、结构化错误路径、
   dispose 幂等与字符串所有权；
-- `node/demo.mjs`（39 项检查，验收主体）：五段自断言——工具回合 + 实时事件流（worker 线程跑
+- `node/demo.mjs`（61 项检查，验收主体）：六段自断言——工具回合 + 实时事件流（worker 线程跑
   `prompt`、主线程 pump 同一句柄）、跨线程 `abort`（`prompt` 返回 1、partial 文本不进历史）、
   只读访问器与事件流逐条对照、持久化（`persist: false` 零文件、JSONL 落盘位置、`session_id`
-  续会回放并追加）、坏选项错误路径。
+  续会回放并追加）、排队用户输入（主线程在回合中途 `steer`、prompt 前 `follow_up`、`clear_pending`
+  交回两个队列且撤回文本既不进请求也不进历史、64 条封顶与满队列显式错误、disposed 句柄拒收）、
+  坏选项错误路径。
 
-全部通过时打印 `PASS: slimcode-ffi Node demo — 39 checks` 与
+全部通过时打印 `PASS: slimcode-ffi Node demo — 61 checks` 与
 `PASS: slimcode-ffi demo (2 script(s))`；任何一项失败打印 `FAIL <检查名> — <细节>` 并非零退出。
 `node:ffi` 在 stderr 打印一行 `ExperimentalWarning: FFI is an experimental feature…` 是正常的、
 **不是失败**；`--no-experimental-ffi`（或 `NODE_OPTIONS`）会禁用该模块，脚本会直接报错。
@@ -885,11 +972,35 @@ gui/
 要点：
 
 - **会话**：v1 单活跃会话（对齐 TUI 的"当前会话"心智）；`prompt` 在 worker 线程上跑（SDK 同步、
-  单飞），`cancel` 只调 `abort()`（跨线程、只碰取消令牌、不等会话锁，连在途 `bash` 一起杀）；
+  单飞），`cancel` 先调 `abort()`（跨线程、只碰取消令牌、不等会话锁，连在途 `bash` 一起杀），
+  再把尚未投递的排队文本交回前端（见下面“停止不丢文本”一项）；
 - **事件桥**：每次 `prompt` 一个 Tauri v2 `Channel<GuiWireEvent>`；worker 线程把每个 `SdkEvent`
   `encode` 成扁平 JSON 后 `channel.send()`；`SdkEvent` / `DisplayItem` 不加 `Serialize`
   （internally-tagged 装不下 newtype-in-primitive，ADR-0023 D3），所以 GUI 有自己的 wire 枚举，
   穷尽 match（无 `_` 分支），`DisplayItem` 新增变体即编译失败；
+- **转向 / 后续消息（steering / follow-up，ADR-0033，ticket 05）**：回合在跑时输入框不再被
+  “a turn is already running” 挡回去——`prompt` 仍是单飞，前端按 `running` 分流：
+  - 提交（Enter / `Steer` 按钮）走 `steer(text)`：文本在下一次 provider 请求前作为普通 user
+    消息进入历史；若模型已在收尾，则在 would-stop 边界投递，不会被搁到下一个 prompt 才生效；
+  - `Cmd/Ctrl+Enter` 或 `Follow-up` 按钮走 `follow_up(text)`：模型将要停下时才作答，同一个
+    run 内继续，不新开回合；
+  - 两条队列各自 64 上限、满即 `Err`（错误里写明容量）；前端收到错误就保留输入框里的文本并
+    弹横幅，绝不静默丢弃。输入框只在宿主接受后才清空，所以被拒的提交还能改。
+- **待投递队列的可见与撤回**：SDK 没有 peek API，所以列表由宿主记账（`controller.rs` 的
+  `QueueMirror`，自己一把锁，与 `ControllerInner` 分开——worker 在事件监听里剪枝时会用到它，
+  而调用方可能正拿着 controller 锁等会话锁）。`subscribe_queue(channel)` 返回当前待投递列表，
+  之后每次变化（入队 / 撤回 / 投递 / 换会话 / dispose）都把**整份**列表推给 webview
+  （`queue{steering, follow_up}`，沿用扁平 `kind` 事件规矩）；`clear_pending()` 才是权威撤回
+  （被 demote 到 follow-up 的 steering 会按 `follow_up` 报回来）。宿主收到已投递的 user
+  `message` 事件时把对应条目从镜像里剪掉，所以列表不会留着一条已经进历史的文本；剪枝按
+  文本逐字匹配（投递的 user 消息没有标签，见下条），因此与队列条目逐字相同的 prompt 在极端
+  情况下会让条目早一格消失——纯显示问题，历史与日志不受影响。输入框上方显示这份列表（每条
+  带 `steer` / `follow-up` 标签），`Withdraw` 调 `clear_pending()` 把文本放回输入框（放在已有
+  草稿之上，草稿不被覆盖）；纯逻辑在 `ui/src/queue.ts`。
+- **停止不丢文本**：`cancel` 命令返 `{steering, follow_up}`——宿主先 `abort()`（只碰取消令牌、
+  不等会话锁），再 `clear_pending()` 把未投递文本交回前端填进输入框。`dispose` 清空两条队列，
+  所以释放后不会留下谁都不认领的队列文本（`steer` / `follow_up` / `prompt` 一律返回
+  disposed 错误），镜像也一并清空。
 - **会话共享**：与 CLI/TUI 共用同一 slimcode_home 下的 JSONL 会话仓库（同一个
   `SessionStore.entries()` 出列表，`with_session_id` 续会），CLI 建的会话 GUI 能恢复、反之亦然；
 - **项目目录**：宿主用启动时的 `std::env::current_dir()` 作为项目目录（`resolve_project_home` →
@@ -898,7 +1009,9 @@ gui/
 - **设置**：`gui.toml`（slimcode_home 下）存 `model` / `base_url` / `cache` / 可选 `api_key`，
   启动读出作为 SDK overrides 传入；**绝不写 `config.toml`**（那是 CLI/TUI/GUI 共享的第三层，
   GUI 写它会静默改变其它前端行为）；api_key v1 明文 + 0600，Keychain 为 v2 增强；
-- **渲染**：assistant 正文走 markdown（CommonMark + GFM，ADR-0028）：单一 `Markdown` 组件（`react-markdown` + `remark-gfm`、`skipHtml`）在渲染时解析，Block 模型仍只存原始文本，所以直播与 resume 回放同构；标题保留 `#`×N 作为 Heading marker，字号只做两档；围栏代码块带语言标签、正文 sans / 代码 mono；`http(s)` 链接经 `tauri-plugin-opener`（宿主已注册；capability 只授 `opener:allow-open-url` 且 scope 限 `http(s)`，不含文件管理器 reveal）开系统浏览器，其余 target 调用 `preventDefault` 后不跳转；图片不渲染（`img` → alt 文本占位，避免 CSP 为 null 时模型输出引发远程请求）；GFM 的任务列表勾选框降级为 `☐`/`☑` 文本、脚注引用降级为字面 `[^id]` 并丢弃其定义（否则会出现模型没写过的 “Footnotes” 标题，破坏 marker 计数）；流式不再拼 `▌` 光标；
+- **渲染**：user 消息一律按普通 user block 渲染——投递后的 steering / follow-up 与亲手敲的
+  prompt 在回放里不可区分（无标签，见上面“回放诚实”一项），前端不做任何猜测性标注；
+  assistant 正文走 markdown（CommonMark + GFM，ADR-0028）：单一 `Markdown` 组件（`react-markdown` + `remark-gfm`、`skipHtml`）在渲染时解析，Block 模型仍只存原始文本，所以直播与 resume 回放同构；标题保留 `#`×N 作为 Heading marker，字号只做两档；围栏代码块带语言标签、正文 sans / 代码 mono；`http(s)` 链接经 `tauri-plugin-opener`（宿主已注册；capability 只授 `opener:allow-open-url` 且 scope 限 `http(s)`，不含文件管理器 reveal）开系统浏览器，其余 target 调用 `preventDefault` 后不跳转；图片不渲染（`img` → alt 文本占位，避免 CSP 为 null 时模型输出引发远程请求）；GFM 的任务列表勾选框降级为 `☐`/`☑` 文本、脚注引用降级为字面 `[^id]` 并丢弃其定义（否则会出现模型没写过的 “Footnotes” 标题，破坏 marker 计数）；流式不再拼 `▌` 光标；
 - **卡片区（Card view，ADR-0030）**：`cards.rs` 承载这条旁路——`CardController`（自己的 `Arc<Mutex<CardRuntime>>`，与 `ControllerInner` 分开锁：生成在 fragment 流上跑，而回合可能持着会话锁）、`CardStore`（宿主侧镜像）、`Framing`（kind 行识别）与 `generate`：
   - **触发**：worker 里 `session.prompt()` 返回 `Completed` 后调 `cards.generate(...)`；`Cancelled` / `Err` 不触发。下一次 `prompt` 开始即 `cards.cancel()`（只取消、不 join，绝不阻塞网络读），`dispose` 才 join 全部；单飞（已有生成在跑时 `regenerate_cards` 报 `already running`）。
   - **事件表**：`card_begin{card_id}` / `card_op{card_id, op}` / `card_end{card_id, ok}` / `cards_snapshot{cards}`，统一以 `kind` 作 tag（snake_case）；`card_id` 就是 Card kind。`subscribe_cards(channel, system_prompt)` 返回 `Vec<CardSnapshot>`，所以窗口重载靠同一次订阅恢复；新/切/删会话后宿主 `reseed()` 并推空快照。
@@ -907,6 +1020,10 @@ gui/
   - **提示词分界**：**系统提示由前端生成并透传**——`cardSystemPrompt()` 从 zod catalog（`ui/src/cardCatalog.ts`）现生成，组件词表只有这一份，宿主不留第二份描述；**user 提示由宿主拼装**——`card_user_prompt` = 会话摘要（`transcript_digest`：倒序 20 条 / 8000 字符，user 与 assistant 全文、工具调用只留名称、工具结果截断到 400 字符、更早的消息折成一行省略说明）+ 当前卡片快照 + 本次触发原因（回合完成 / 手动）。
   - **用量**：卡片请求新建一个 provider 实例（不与会话共享），`with_cache(false).with_max_tokens(4000).with_thinking(false)`、空工具集、独立取消令牌与线程，所以既不计入会话 usage / HUD，也不占上下文。thinking 在 `ProviderConfig` 里默认开（wire 的 `enable_thinking` 为 `true` 时省略，普通回合字节形状不变），卡片这一次生成强制关：思考内容不会渲染进卡片，还会白花 token 并拖慢第一个 patch。
   - **前端**：`ui/src/cards.ts` 是纯函数 reducer（`applyFragments` / `reduceCards`，按 rAF 合批进 React），`ui/src/cardRegistry.tsx` 是九个组件的 registry（未知类型→`UnknownType` 占位、每张卡一个错误边界降级为 `Stub`），`ui/src/components/CardView.tsx` 是固定宽度的可折叠面板（DEV 构建多一个 `Preview` 按钮，用 `CARD_DEMO_OPS` 逐行回放，不花模型调用）。
+- **回放诚实**：投递后的 steering / follow-up 就是普通 user 消息（同一个 message sink、
+  同一份 JSONL、同一个 `SdkEvent::Message`），**不带标签或元数据**。因此 replay（resume 一份
+  日志）看到的一条 user 消息无法区分“注入的 steering / follow-up”和“亲手敲的 prompt”——
+  这是机制 spec 与 ADR-0033 显式接受的限制（pi 同样如此），文档如实写明而不假装能区分。
 - **门禁**：`gui/` 不是 workspace member，workspace 的 `cargo test` / clippy / `architecture.rs`
   矩阵不受影响；GUI 自己的 Rust 测试在 `gui/src-tauri` 内跑（FakeProvider + `with_home(scratch)`
   注入，沿用 `crates/sdk/tests/` 模式，离线无 key）；

@@ -3,11 +3,12 @@
 //! Shape locked by `.scratch/slimcode-v1` ticket 04:
 //! - the loop is a value, [`AgentRunner`] (ADR-0011 D1): one run's tools,
 //!   config, cancel token and event subscription, with `run` driving the loop;
-//!   ADR-0031 widens that seam into the seven-phase pipeline ([`PhaseHooks`]:
+//!   ADR-0031 widens that seam into the phase pipeline ([`PhaseHooks`]:
 //!   `pre_turn` / `pre_chat` / `after_chat` / `pre_tool` / `after_tool` /
-//!   `post_iteration` / `after_turn`) over an immutable [`RunSpec`] and a
-//!   mutable [`RunState`] — the single loop's only extension seam, reached by
-//!   the expand–contract move that retired ADR-0015's three hooks;
+//!   `post_iteration` / `before_stop` / `after_turn`) over an immutable
+//!   [`RunSpec`] and a mutable [`RunState`] — the single loop's only extension
+//!   seam, reached by the expand–contract move that retired ADR-0015's three
+//!   hooks, and made eight-phase by ADR-0033's `before_stop` boundary;
 //! - loop: model response with `tool_calls` → execute tools → append tool
 //!   results → loop, until the model stops calling tools;
 //! - stop conditions: no tool_calls → `Completed`; user interrupt (cancel
@@ -284,12 +285,13 @@ fn dispatch(tools: &[Tool], history: &[AgentMessage], tc: &ToolCall) -> ToolOutc
 /// it is produced. `Err` aborts the loop (used to propagate renderer errors).
 pub type EventSink<'a> = &'a mut dyn FnMut(AgentEvent) -> Result<(), String>;
 
-// --- seven-phase pipeline (ADR-0031) --------------------------------------
+// --- phase pipeline (ADR-0031, eighth phase ADR-0033) ---------------------
 //
 // ADR-0031 lifts slimbot's proven phase pipeline into the single loop as its
 // extension seam: `pre_turn / pre_chat / after_chat / pre_tool / after_tool /
-// post_iteration / after_turn`, threaded over an immutable [`RunSpec`] and a
-// mutable [`RunState`]. The expand–contract move that added it alongside
+// post_iteration / after_turn`, and ADR-0033 adds the would-stop `before_stop`
+// boundary, threaded over an immutable [`RunSpec`] and a mutable [`RunState`].
+// The expand–contract move that added it alongside
 // ADR-0015's three hooks has now closed: those hooks are retired, so this is
 // the loop's only seam. A runner with no phase hooks registered behaves
 // byte-for-byte like the pre-pipeline loop (the equivalence gate), because
@@ -403,6 +405,11 @@ pub struct AbortReason(pub String);
 /// D2): the message history so far, the loop counters, and a typed
 /// cross-phase [`Extensions`] map. Hooks receive it by `&mut` and may rewrite
 /// [`RunState::messages`] or stash state in `extensions`.
+///
+/// Hooks do not push user messages into [`RunState::messages`] directly: they
+/// [`stage_user_message`](RunState::stage_user_message) and the kernel flushes
+/// what was staged after the phase, into history and the event stream at once
+/// (ADR-0033 D2).
 #[derive(Debug)]
 pub struct RunState {
     /// The history, including the latest user message and every entry the run
@@ -423,6 +430,27 @@ pub struct RunState {
     pub initial_message_count: usize,
     /// Cross-phase typed state, empty at the start of each turn.
     pub extensions: Extensions,
+    /// User messages a phase staged and the kernel has not flushed yet. Private
+    /// so the flush order (history push, then `AgentEvent::Message`) stays the
+    /// kernel's alone (ADR-0033 D2).
+    staged: Vec<AgentMessage>,
+}
+
+impl RunState {
+    /// Stage `text` as a user message for the kernel to flush after this
+    /// phase's hooks have run (ADR-0033 D2): it then enters **Message history**
+    /// and is announced as an [`AgentEvent::Message`] with no usage, exactly
+    /// like a naturally produced message. Staging is the only way a hook puts
+    /// user text into the run.
+    pub fn stage_user_message(&mut self, text: impl Into<String>) {
+        self.staged.push(AgentMessage::text(Role::User, text));
+    }
+
+    /// Kernel-only: take everything staged since the last flush, in staging
+    /// order, leaving the buffer empty.
+    fn take_staged(&mut self) -> Vec<AgentMessage> {
+        std::mem::take(&mut self.staged)
+    }
 }
 
 /// The `pre_turn` / `pre_chat` / `post_iteration` callback shape: read the
@@ -471,18 +499,27 @@ pub struct AfterTool<'a>(pub AfterToolHook<'a>);
 /// loop turns again.
 pub struct PostIteration<'a>(pub GateHook<'a>);
 
+/// A `before_stop` hook: once at the would-stop boundary, where the model
+/// returned [`FinishReason::Stop`] and the loop would otherwise end (ADR-0033
+/// D1). A [`GateHook`] like `pre_turn` / `pre_chat`: `Continue` keeps the run
+/// alive **only** when the hook staged at least one user message (a bare
+/// `Continue` is treated as a stop, the fail-safe against a spinning loop), and
+/// `Abort` ends the run. It never runs on cancel, error, iteration cap or
+/// timeout.
+pub struct BeforeStop<'a>(pub GateHook<'a>);
+
 /// An `after_turn` hook: once when the run stops — on Completed, Cancelled and
 /// Abort alike, never on an errored run — with the final history and stop
 /// reason. It always runs (ADR-0031 D2), carrying rollback / consolidation /
 /// terminal events.
 pub struct AfterTurn<'a>(pub AfterTurnHook<'a>);
 
-/// The seven-phase hook bundle (ADR-0031 D2), all lists empty by default. Each
-/// phase runs its hooks in registration order; `pre_turn` / `pre_chat` /
-/// `after_chat` / `post_iteration` return [`HookAction`], `pre_tool` returns
-/// [`ToolHookAction`] per call, `after_tool` and `after_turn` return
-/// `Result<()>`. Registering a bot-only hook leaves the code path untouched
-/// when the lists are empty.
+/// The hook bundle (ADR-0031 D2, eighth phase per ADR-0033 D1), all lists empty
+/// by default. Each phase runs its hooks in registration order; `pre_turn` /
+/// `pre_chat` / `before_stop` / `post_iteration` return [`HookAction`],
+/// `pre_tool` returns [`ToolHookAction`] per call, `after_tool` and `after_turn`
+/// return `Result<()>`. Registering a bot-only hook leaves the code path
+/// untouched when the lists are empty.
 #[derive(Default)]
 pub struct PhaseHooks<'a> {
     pub pre_turn: Vec<PreTurn<'a>>,
@@ -491,95 +528,103 @@ pub struct PhaseHooks<'a> {
     pub pre_tool: Vec<PreTool<'a>>,
     pub after_tool: Vec<AfterTool<'a>>,
     pub post_iteration: Vec<PostIteration<'a>>,
+    /// Runs once per would-stop boundary (ADR-0033 D1).
+    pub before_stop: Vec<BeforeStop<'a>>,
     pub after_turn: Vec<AfterTurn<'a>>,
 }
 
-/// Default capacity of a pending-injection queue (ticket 19). The queue is
-/// bounded so a host that floods a session with injections gets an explicit
-/// error instead of silently dropping messages or growing without limit.
-pub const INJECT_QUEUE_CAPACITY: usize = 64;
+/// Capacity of a [`UserMessageQueue`] (ADR-0033 D3). Fixed rather than
+/// configurable: the queue is bounded so a host that floods a session gets an
+/// explicit error instead of silently dropped text or unbounded growth.
+pub const USER_MESSAGE_QUEUE_CAPACITY: usize = 64;
 
-/// A bounded FIFO queue of external messages waiting to enter a run at its
-/// next iteration boundary (ticket 19). Cloned handles share the same buffer:
-/// `push` may be called from any thread (it never touches the session lock)
-/// and the `pre_chat` drain hook consumes whatever has accumulated.
+/// A bounded FIFO of user texts waiting to enter a run (ADR-0033 D3). Cloned
+/// handles share the buffer, so `push` may be called from any thread and never
+/// touches the session lock. The owner drains the whole queue at a phase
+/// boundary — through [`drain_user_messages_pre_chat`] or
+/// [`drain_user_messages_before_stop`] — so no entry is delivered twice and
+/// push order is kept.
 #[derive(Clone, Debug)]
-pub struct InjectQueue {
+pub struct UserMessageQueue {
     inner: Arc<Mutex<VecDeque<String>>>,
-    capacity: usize,
 }
 
-impl Default for InjectQueue {
+impl Default for UserMessageQueue {
     fn default() -> Self {
-        Self::with_capacity(INJECT_QUEUE_CAPACITY)
+        Self::new()
     }
 }
 
-impl InjectQueue {
-    /// A queue with the default bounded capacity.
+impl UserMessageQueue {
+    /// An empty queue with the fixed [`USER_MESSAGE_QUEUE_CAPACITY`] bound.
     pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// A queue with an explicit capacity. A capacity of zero rejects every
-    /// push; the queue itself still drains cleanly.
-    pub fn with_capacity(capacity: usize) -> Self {
         Self {
             inner: Arc::new(Mutex::new(VecDeque::new())),
-            capacity,
         }
     }
 
-    /// Append `text` to the back of the queue. Returns an error when the queue
-    /// is full — nothing is dropped silently.
+    /// Append `text` to the back of the queue. A full queue returns an error
+    /// naming the capacity — nothing is ever dropped to make room.
     pub fn push(&self, text: impl Into<String>) -> Result<(), String> {
         let mut queue = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if queue.len() >= self.capacity {
+        if queue.len() >= USER_MESSAGE_QUEUE_CAPACITY {
             return Err(format!(
-                "injection queue is full (capacity {})",
-                self.capacity
+                "user message queue is full (capacity {USER_MESSAGE_QUEUE_CAPACITY})"
             ));
         }
         queue.push_back(text.into());
         Ok(())
     }
 
-    /// Remove and return every queued message in push order. An empty queue
+    /// Remove and return every queued text in push order. An empty queue
     /// returns an empty vector immediately (it never blocks on a producer).
     pub fn drain(&self) -> Vec<String> {
         let mut queue = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         queue.drain(..).collect()
     }
 
-    /// Discard every queued message (used when a session is disposed with a
-    /// non-empty queue, so the entries are released without a dedicated
-    /// drain thread).
-    pub fn clear(&self) {
-        self.drain();
-    }
-
-    /// How many messages are currently queued.
-    pub fn len(&self) -> usize {
-        self.inner.lock().unwrap_or_else(|e| e.into_inner()).len()
-    }
-
-    /// Whether no messages are currently queued.
-    pub fn is_empty(&self) -> bool {
-        self.len() == 0
+    /// Move entries from the front of this queue into `target`, in push order,
+    /// until `target` is full; whatever does not fit stays here, unchanged and
+    /// in order. Returns the number moved.
+    ///
+    /// This is for a caller re-homing pending text from one queue to another
+    /// (ADR-0033 D7: steering that never reached a provider request degrades
+    /// into a follow-up). It can never drop an entry — a full `target` just
+    /// stops the move — and it never blocks on anything but the two buffers.
+    /// Both are locked together (`self` first, then `target`), so all callers
+    /// must move in the same direction to stay deadlock-free.
+    pub fn move_front_into(&self, target: &UserMessageQueue) -> usize {
+        let mut source = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut target = target.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let moved = (USER_MESSAGE_QUEUE_CAPACITY - target.len()).min(source.len());
+        target.extend(source.drain(..moved));
+        moved
     }
 }
 
-/// Build a `pre_chat` hook that drains an [`InjectQueue`] into the run history
-/// as plain user messages (ticket 19). Because `pre_chat` runs before every
-/// provider request — including the first — a message pushed while a turn is
-/// in flight enters the next iteration through `convert`, and one pushed
-/// before the turn enters the first iteration. These entries do not emit an
-/// `AgentEvent::Message`, so they are not auto-recorded in the session log
-/// (host-owned bookkeeping; left for a later slice).
-pub fn drain_injections_pre_chat(queue: InjectQueue) -> PreChat<'static> {
+/// Build a `pre_chat` hook that stages everything queued, in push order, as
+/// user messages (ADR-0033 D3). Because `pre_chat` runs before every provider
+/// request — the first one included — text pushed while a turn is in flight
+/// enters the next request, and text pushed before the turn enters the first
+/// one. The kernel flushes what the hook staged into history and the event
+/// stream, so these entries reach the session and its log like any other.
+pub fn drain_user_messages_pre_chat(queue: UserMessageQueue) -> PreChat<'static> {
     PreChat(Box::new(move |_spec: &RunSpec, state: &mut RunState| {
         for text in queue.drain() {
-            state.messages.push(AgentMessage::text(Role::User, text));
+            state.stage_user_message(text);
+        }
+        Ok(HookAction::Continue)
+    }))
+}
+
+/// Build a `before_stop` hook that stages everything queued, in push order, as
+/// user messages (ADR-0033 D3). It returns `Continue` because the staging is
+/// the actual signal: the kernel continues the run iff the phase staged
+/// something, so a hook with an empty queue is a no-op stop.
+pub fn drain_user_messages_before_stop(queue: UserMessageQueue) -> BeforeStop<'static> {
+    BeforeStop(Box::new(move |_spec: &RunSpec, state: &mut RunState| {
+        for text in queue.drain() {
+            state.stage_user_message(text);
         }
         Ok(HookAction::Continue)
     }))
@@ -614,9 +659,9 @@ pub struct AgentRunner<'a> {
     pub cancel: &'a CancelToken,
     /// The live event subscription.
     pub on_event: EventSink<'a>,
-    /// The seven-phase pipeline (ADR-0031): the loop's only extension seam
-    /// (defaults to all-empty, in which case the loop is byte-identical to the
-    /// pre-pipeline behavior).
+    /// The phase pipeline (ADR-0031, `before_stop` per ADR-0033): the loop's
+    /// only extension seam (defaults to all-empty, in which case the loop is
+    /// byte-identical to the pre-pipeline behavior).
     pub phases: PhaseHooks<'a>,
     /// The tracing collaborator (ADR-0031 D4): when set, the kernel opens a
     /// RAII span at each operand call (`iteration`, `provider.chat`,
@@ -650,6 +695,30 @@ impl<'a> AgentRunner<'a> {
     /// alive for exactly the guarded operation.
     fn span(&self, name: &str) -> Option<SpanRecorder> {
         self.tracer.as_ref().and_then(|tracer| tracer.start(name))
+    }
+
+    /// Flush the user messages a phase staged (ADR-0033 D2): each one is pushed
+    /// into **Message history** and announced as an [`AgentEvent::Message`]
+    /// with no usage, in staging order, before the loop proceeds. Returns how
+    /// many were flushed, which is what decides whether a would-stop boundary
+    /// continues the run.
+    ///
+    /// This is the single emission point for staged user text, so it reaches
+    /// the session state, the session log and the host's events through the
+    /// same sink as every other history entry.
+    fn flush_staged(&mut self, state: &mut RunState) -> Result<usize, String> {
+        let staged = state.take_staged();
+        for message in staged.iter() {
+            state.messages.push(message.clone());
+            on_event_call(
+                &mut self.on_event,
+                AgentEvent::Message {
+                    message: message.clone(),
+                    usage: None,
+                },
+            )?;
+        }
+        Ok(staged.len())
     }
 
     /// Drive one run over `messages` (already including the latest user
@@ -699,6 +768,7 @@ impl<'a> AgentRunner<'a> {
             iterations: 0,
             initial_message_count,
             extensions: Extensions::default(),
+            staged: Vec::new(),
         };
 
         // Guardrail deadline (ticket 08): only read off the clock when a timeout
@@ -725,6 +795,11 @@ impl<'a> AgentRunner<'a> {
                 }
             }
         }
+        // Flush what `pre_turn` staged before honouring the abort: the text has
+        // already left the hook, so dropping it here would be a silent loss
+        // (the spec's "bounded, not lossy" rule — `dispose` is the only silent
+        // drop path).
+        self.flush_staged(&mut state)?;
 
         // Unbounded loop: a coding agent runs until the model stops calling
         // tools (`FinishReason::Stop`), the caller cancels, a phase aborts, or
@@ -770,6 +845,10 @@ impl<'a> AgentRunner<'a> {
                             }
                         }
                     }
+                    // Flush what `pre_chat` staged — before honouring the
+                    // abort, so a message a hook (or its sibling) staged is
+                    // never dropped on the way out.
+                    self.flush_staged(&mut state)?;
                     if cut {
                         break 'run StopReason::Completed;
                     }
@@ -867,10 +946,15 @@ impl<'a> AgentRunner<'a> {
                         }
                     }
                     if cut {
+                        // The vetoed assistant message is dropped; anything the
+                        // phase staged is still delivered.
+                        self.flush_staged(&mut state)?;
                         break 'run StopReason::Completed;
                     }
                 }
                 state.messages.push(asst.clone());
+                // A message `after_chat` staged follows the message it revised.
+                self.flush_staged(&mut state)?;
 
                 match reason {
                     FinishReason::Stop => {
@@ -885,7 +969,36 @@ impl<'a> AgentRunner<'a> {
                                 usage,
                             },
                         )?;
-                        break 'run StopReason::Completed;
+
+                        // before_stop: the would-stop boundary (ADR-0033 D1).
+                        // It runs after the final assistant message entered
+                        // history and was announced, so anything it stages
+                        // follows that answer. An `Abort` ends the run; a
+                        // `Continue` continues it only when something was
+                        // staged — a bare `Continue` is the fail-safe stop.
+                        let mut cut = false;
+                        for hook in self.phases.before_stop.iter_mut() {
+                            match (hook.0)(&spec, &mut state)? {
+                                HookAction::Continue => {}
+                                HookAction::Abort { reason } => {
+                                    state.extensions.insert(AbortReason(reason));
+                                    cut = true;
+                                    break;
+                                }
+                            }
+                        }
+                        // Flush first: an abort stops the run, it does not
+                        // discard what the phase staged.
+                        let staged = self.flush_staged(&mut state)?;
+                        if cut {
+                            break 'run StopReason::Completed;
+                        }
+                        if staged == 0 {
+                            break 'run StopReason::Completed;
+                        }
+                        // Fall through to one more iteration of the same run:
+                        // the follow-up extends the turn, it does not start a
+                        // new one (one Stop event, one after_turn).
                     }
                     FinishReason::ToolCalls => {
                         // The assistant-message event is emitted inside
@@ -915,6 +1028,10 @@ impl<'a> AgentRunner<'a> {
                                     }
                                 }
                             }
+                            // Flush what `post_iteration` staged — it follows
+                            // the batch's tool results, before the next
+                            // request, and survives the phase's own abort.
+                            self.flush_staged(&mut state)?;
                             if cut {
                                 break 'run StopReason::Completed;
                             }
@@ -932,6 +1049,10 @@ impl<'a> AgentRunner<'a> {
         for hook in self.phases.after_turn.iter_mut() {
             (hook.0)(&spec, &mut state, &stop)?;
         }
+        // `stage_user_message` is the only way a hook puts user text into the
+        // run, so `after_turn` stages through the same flush as every other
+        // phase — still before the terminal `Stop` event.
+        self.flush_staged(&mut state)?;
         on_event_call(&mut self.on_event, AgentEvent::Stop(stop.clone()))?;
         Ok((state.messages, stop))
     }
@@ -1229,7 +1350,7 @@ mod tests {
     use super::*;
     use std::sync::Arc;
     use std::sync::Mutex;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     // --- helpers -----------------------------------------------------------
 
@@ -1266,6 +1387,9 @@ mod tests {
     struct FakeProvider {
         script: Vec<Vec<Delta>>,
         calls: usize,
+        /// The message list handed to every `chat`, in call order: the seam
+        /// that lets a test assert what the model saw on request N.
+        seen: Vec<Vec<Message>>,
         /// Optional: cancel the shared token before returning the Nth call's
         /// batch (1-based), simulating Esc arriving mid-request.
         cancel_on_call: Option<usize>,
@@ -1281,6 +1405,7 @@ mod tests {
             Self {
                 script,
                 calls: 0,
+                seen: Vec::new(),
                 cancel_on_call: None,
                 cancel: None,
                 usage: TokenUsage::default(),
@@ -1302,13 +1427,14 @@ mod tests {
     impl Provider for FakeProvider {
         fn chat(
             &mut self,
-            _messages: &[Message],
+            messages: &[Message],
             _tools: &[ToolSpec],
             _config: &ProviderConfig,
             _cancel: &CancelToken,
             on_delta: &mut dyn FnMut(Delta) -> Result<(), String>,
         ) -> Result<Option<TokenUsage>, String> {
             self.calls += 1;
+            self.seen.push(messages.to_vec());
             if let (Some(cancel), Some(n)) = (&self.cancel, self.cancel_on_call)
                 && self.calls == n
             {
@@ -3178,7 +3304,7 @@ mod tests {
         );
     }
 
-    // --- seven-phase pipeline (ADR-0031, engine ticket 02) -----------------
+    // --- phase pipeline (ADR-0031, engine ticket 02) -----------------------
 
     /// The loop harness with a caller-supplied [`PhaseHooks`] bundle (and no
     /// old hooks). Events are collected so tests assert the external stream.
@@ -3774,6 +3900,776 @@ mod tests {
         assert!(
             after_ran.load(Ordering::SeqCst),
             "after_turn runs on cancel"
+        );
+    }
+
+    // --- staged user messages (ADR-0033 D2) --------------------------------
+
+    #[test]
+    fn a_staged_pre_chat_user_message_reaches_history_and_the_sink_before_the_request() {
+        // A phase hook never pushes into history itself: it stages the text and
+        // the kernel flushes it — into `RunState::messages` and out through
+        // `AgentEvent::Message` (usage `None`) — before the gated request.
+        let mut phases = PhaseHooks::default();
+        phases.pre_chat.push(PreChat(Box::new(|_s, st| {
+            st.stage_user_message("STEER::pre-chat");
+            Ok(HookAction::Continue)
+        })));
+        let mut p = FakeProvider::new(vec![vec![t("answer"), done_stop()]]);
+        let tools: [Tool; 0] = [];
+        let (messages, stop, events) = run_with_phases(
+            &mut p,
+            &tools,
+            RunConfig::default(),
+            &CancelToken::new(),
+            &default_system(),
+            vec![AgentMessage::text(Role::User, "user")],
+            &mut phases,
+        )
+        .unwrap();
+        assert_eq!(stop, StopReason::Completed);
+        assert_eq!(p.calls, 1);
+        // What the model saw on the gated request, in order.
+        let seen_user: Vec<String> = p.seen[0]
+            .iter()
+            .filter(|m| m.role == Role::User)
+            .map(|m| m.text_content())
+            .collect();
+        assert_eq!(seen_user, vec!["user", "STEER::pre-chat"]);
+        // The flushed message is an ordinary history entry, before the answer.
+        let history: Vec<String> = messages.iter().map(|m| m.text_content()).collect();
+        assert_eq!(history, vec!["user", "STEER::pre-chat", "answer"]);
+        // The sink announced it as a `Message` carrying no usage, and the
+        // announcement precedes the assistant answer's.
+        let announced: Vec<(String, bool)> = events
+            .iter()
+            .filter_map(|e| match e {
+                AgentEvent::Message { message, usage } => {
+                    Some((message.text_content(), usage.is_some()))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            announced,
+            vec![
+                ("STEER::pre-chat".to_string(), false),
+                ("answer".to_string(), true),
+            ]
+        );
+    }
+
+    // --- the `before_stop` boundary (ADR-0033 D1) --------------------------
+
+    /// A `before_stop` hook that records itself and stages `text` on its first
+    /// visit only, so a second would-stop boundary finds nothing staged.
+    fn before_stop_stages_once(
+        rec: &Arc<Mutex<Vec<String>>>,
+        text: &'static str,
+    ) -> BeforeStop<'static> {
+        let r = rec.clone();
+        let mut fired = false;
+        BeforeStop(Box::new(move |_s, st| {
+            push(&r, "first hook");
+            if !fired {
+                fired = true;
+                st.stage_user_message(text);
+            }
+            Ok(HookAction::Continue)
+        }))
+    }
+
+    #[test]
+    fn before_stop_continues_the_run_when_it_staged_a_message() {
+        // The model stopped; the phase stages one user message; the same run
+        // makes exactly one more request instead of ending — and still emits
+        // one Stop event and runs one after_turn (ADR-0033 D1).
+        let order = labels();
+        let after_turns = Arc::new(AtomicUsize::new(0));
+        let mut phases = PhaseHooks::default();
+        // Two hooks, in registration order.
+        phases
+            .before_stop
+            .push(before_stop_stages_once(&order, "FOLLOW-UP"));
+        {
+            let o = order.clone();
+            phases.before_stop.push(BeforeStop(Box::new(move |_s, _st| {
+                push(&o, "second hook");
+                Ok(HookAction::Continue)
+            })));
+        }
+        {
+            let a = after_turns.clone();
+            phases
+                .after_turn
+                .push(AfterTurn(Box::new(move |_s, _st, _stop| {
+                    a.fetch_add(1, Ordering::SeqCst);
+                    Ok(())
+                })));
+        }
+        let mut p = FakeProvider::new(vec![
+            vec![t("first answer"), done_stop()],
+            vec![t("second answer"), done_stop()],
+        ]);
+        let tools: [Tool; 0] = [];
+        let (messages, stop, events) = run_with_phases(
+            &mut p,
+            &tools,
+            RunConfig::default(),
+            &CancelToken::new(),
+            &default_system(),
+            vec![AgentMessage::text(Role::User, "user")],
+            &mut phases,
+        )
+        .unwrap();
+        assert_eq!(stop, StopReason::Completed);
+        assert_eq!(p.calls, 2, "a staged message buys exactly one more request");
+        // The staged message reached the second request as a user message.
+        let seen_user: Vec<String> = p.seen[1]
+            .iter()
+            .filter(|m| m.role == Role::User)
+            .map(|m| m.text_content())
+            .collect();
+        assert_eq!(seen_user, vec!["user", "FOLLOW-UP"]);
+        // It sits in history after the final answer that preceded it, and it was
+        // announced as an ordinary message with no usage.
+        let history: Vec<String> = messages.iter().map(|m| m.text_content()).collect();
+        assert_eq!(
+            history,
+            vec!["user", "first answer", "FOLLOW-UP", "second answer"]
+        );
+        let announced: Vec<(String, bool)> = events
+            .iter()
+            .filter_map(|e| match e {
+                AgentEvent::Message { message, usage } => {
+                    Some((message.text_content(), usage.is_some()))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            announced,
+            vec![
+                ("first answer".to_string(), true),
+                ("FOLLOW-UP".to_string(), false),
+                ("second answer".to_string(), true),
+            ]
+        );
+        // One turn, one stop: the continuation extends the run, it does not fake
+        // a new one.
+        assert_eq!(after_turns.load(Ordering::SeqCst), 1, "one after_turn");
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| matches!(e, AgentEvent::Stop(_)))
+                .count(),
+            1,
+            "one Stop event"
+        );
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| matches!(e, AgentEvent::Turn { .. }))
+                .count(),
+            2,
+            "the continuation is a second iteration of the same run"
+        );
+        // Hooks ran in registration order at each boundary visited.
+        assert_eq!(
+            *order.lock().unwrap(),
+            vec!["first hook", "second hook", "first hook", "second hook"]
+        );
+    }
+
+    #[test]
+    fn a_before_stop_continue_with_nothing_staged_stops_the_run() {
+        // Fail-safe (ADR-0033 D1): `Continue` is not a request to keep going —
+        // only a staged message is. An always-`Continue` hook must not spin the
+        // loop.
+        let mut phases = PhaseHooks::default();
+        phases
+            .before_stop
+            .push(BeforeStop(Box::new(|_s, _st| Ok(HookAction::Continue))));
+        let mut p = FakeProvider::new(vec![
+            vec![t("answer"), done_stop()],
+            vec![t("never"), done_stop()],
+        ]);
+        let tools: [Tool; 0] = [];
+        let (_, stop, _) = run_with_phases(
+            &mut p,
+            &tools,
+            RunConfig::default(),
+            &CancelToken::new(),
+            &default_system(),
+            vec![AgentMessage::text(Role::User, "user")],
+            &mut phases,
+        )
+        .unwrap();
+        assert_eq!(stop, StopReason::Completed);
+        assert_eq!(p.calls, 1, "a bare Continue is treated as a stop");
+    }
+
+    /// The `before_stop` phase plus a recorder for it.
+    fn before_stop_recorder(rec: &Arc<Mutex<Vec<String>>>) -> PhaseHooks<'static> {
+        let mut phases = PhaseHooks::default();
+        let r = rec.clone();
+        phases.before_stop.push(BeforeStop(Box::new(move |_s, _st| {
+            push(&r, "before_stop");
+            Ok(HookAction::Continue)
+        })));
+        phases
+    }
+
+    #[test]
+    fn before_stop_never_runs_without_a_model_stop() {
+        // Cancel, provider error, the iteration cap and the timeout all leave
+        // the run before the would-stop boundary, so the phase never runs
+        // (ADR-0033 D1). One scenario per exit path.
+        let tools: [Tool; 0] = [];
+
+        // (a) a cancel landing during the request discards the half answer.
+        let rec = labels();
+        let mut phases = before_stop_recorder(&rec);
+        let cancel = CancelToken::new();
+        let mut p = FakeProvider::new(vec![vec![t("half"), done_stop()]]).cancels_on(1, &cancel);
+        let (_, stop, _) = run_with_phases(
+            &mut p,
+            &tools,
+            RunConfig::default(),
+            &cancel,
+            &default_system(),
+            vec![AgentMessage::text(Role::User, "user")],
+            &mut phases,
+        )
+        .unwrap();
+        assert_eq!(stop, StopReason::Cancelled);
+        assert!(rec.lock().unwrap().is_empty(), "cancel must not run it");
+
+        // (b) a provider error.
+        struct ErrProvider;
+        impl Provider for ErrProvider {
+            fn chat(
+                &mut self,
+                _m: &[Message],
+                _t: &[ToolSpec],
+                _cfg: &ProviderConfig,
+                _c: &CancelToken,
+                _on_delta: &mut dyn FnMut(Delta) -> Result<(), String>,
+            ) -> Result<Option<TokenUsage>, String> {
+                Err("provider exploded".to_string())
+            }
+        }
+        let rec = labels();
+        let mut phases = before_stop_recorder(&rec);
+        let mut p = ErrProvider;
+        let err = run_with_phases(
+            &mut p,
+            &tools,
+            RunConfig::default(),
+            &CancelToken::new(),
+            &default_system(),
+            vec![AgentMessage::text(Role::User, "user")],
+            &mut phases,
+        )
+        .unwrap_err();
+        assert_eq!(err, "provider exploded");
+        assert!(rec.lock().unwrap().is_empty(), "an error must not run it");
+
+        // (c) the iteration cap.
+        let rec = labels();
+        let mut phases = before_stop_recorder(&rec);
+        let mut p = FakeProvider::new(vec![vec![t("never"), done_stop()]]);
+        let (_, stop, _) = run_with_phases(
+            &mut p,
+            &tools,
+            RunConfig {
+                max_iterations: Some(0),
+                ..Default::default()
+            },
+            &CancelToken::new(),
+            &default_system(),
+            vec![AgentMessage::text(Role::User, "user")],
+            &mut phases,
+        )
+        .unwrap();
+        assert_eq!(stop, StopReason::MaxIterations);
+        assert_eq!(p.calls, 0);
+        assert!(rec.lock().unwrap().is_empty(), "the cap must not run it");
+
+        // (d) the timeout guardrail.
+        let rec = labels();
+        let mut phases = before_stop_recorder(&rec);
+        let mut p = FakeProvider::new(vec![vec![t("never"), done_stop()]]);
+        let (_, stop, _) = run_with_phases(
+            &mut p,
+            &tools,
+            RunConfig {
+                timeout: Some(Duration::ZERO),
+                ..Default::default()
+            },
+            &CancelToken::new(),
+            &default_system(),
+            vec![AgentMessage::text(Role::User, "user")],
+            &mut phases,
+        )
+        .unwrap();
+        assert_eq!(stop, StopReason::Timeout);
+        assert!(
+            rec.lock().unwrap().is_empty(),
+            "the timeout must not run it"
+        );
+    }
+
+    // --- the bounded user-message queue (ADR-0033 D3) ----------------------
+
+    #[test]
+    fn the_user_message_queue_drains_in_push_order_and_its_clones_share_the_buffer() {
+        let queue = UserMessageQueue::new();
+        for tag in ["A", "B", "C"] {
+            queue.push(tag).expect("room for three");
+        }
+        assert_eq!(queue.drain(), vec!["A", "B", "C"], "push order is kept");
+        assert_eq!(queue.drain(), Vec::<String>::new(), "draining empties it");
+
+        // A cloned handle pushes into the same buffer (the queue is the shared
+        // handle hosts and hooks both hold).
+        let clone = queue.clone();
+        queue.push("from the owner").expect("push");
+        assert_eq!(clone.drain(), vec!["from the owner"]);
+    }
+
+    #[test]
+    fn the_user_message_queue_is_bounded_and_a_full_push_names_the_capacity() {
+        assert_eq!(USER_MESSAGE_QUEUE_CAPACITY, 64);
+        let queue = UserMessageQueue::new();
+        for i in 0..USER_MESSAGE_QUEUE_CAPACITY {
+            queue.push(format!("m{i}")).expect("inside the bound");
+        }
+        let err = queue.push("overflow").expect_err("a full queue must error");
+        assert!(
+            err.contains(&USER_MESSAGE_QUEUE_CAPACITY.to_string()),
+            "the error must name the capacity: {err}"
+        );
+        // Nothing was dropped to make room.
+        assert_eq!(queue.drain().len(), USER_MESSAGE_QUEUE_CAPACITY);
+    }
+
+    #[test]
+    fn move_front_into_moves_what_fits_and_leaves_the_rest_in_order() {
+        // Re-homing pending text between queues (ADR-0033 D7) must never drop
+        // an entry: what does not fit the target stays behind, in push order.
+        let source = UserMessageQueue::new();
+        let target = UserMessageQueue::new();
+        for i in 0..USER_MESSAGE_QUEUE_CAPACITY - 1 {
+            target.push(format!("t{i}")).expect("inside the bound");
+        }
+        for tag in ["A", "B", "C"] {
+            source.push(tag).expect("push");
+        }
+        assert_eq!(source.move_front_into(&target), 1, "only one entry fits");
+        assert_eq!(
+            source.drain(),
+            vec!["B", "C"],
+            "the entries that did not fit stay in push order"
+        );
+        let moved = target.drain();
+        assert_eq!(moved.len(), USER_MESSAGE_QUEUE_CAPACITY);
+        assert_eq!(
+            moved.last().map(String::as_str),
+            Some("A"),
+            "the moved entry appends behind what was already queued"
+        );
+
+        // An empty target takes the whole source.
+        let source = UserMessageQueue::new();
+        let target = UserMessageQueue::new();
+        for tag in ["A", "B"] {
+            source.push(tag).expect("push");
+        }
+        assert_eq!(source.move_front_into(&target), 2);
+        assert!(source.drain().is_empty());
+        assert_eq!(target.drain(), vec!["A", "B"], "push order is kept");
+    }
+
+    #[test]
+    fn drain_user_messages_pre_chat_stages_the_whole_queue_in_push_order() {
+        // The steering entry point: everything queued before a request enters
+        // that request, in push order, through the kernel's staged path.
+        let queue = UserMessageQueue::new();
+        for tag in ["A", "B", "C"] {
+            queue.push(tag).expect("push");
+        }
+        let mut phases = PhaseHooks::default();
+        phases
+            .pre_chat
+            .push(drain_user_messages_pre_chat(queue.clone()));
+        let mut p = FakeProvider::new(vec![vec![t("answer"), done_stop()]]);
+        let tools: [Tool; 0] = [];
+        let (messages, stop, events) = run_with_phases(
+            &mut p,
+            &tools,
+            RunConfig::default(),
+            &CancelToken::new(),
+            &default_system(),
+            vec![AgentMessage::text(Role::User, "user")],
+            &mut phases,
+        )
+        .unwrap();
+        assert_eq!(stop, StopReason::Completed);
+        let seen_user: Vec<String> = p.seen[0]
+            .iter()
+            .filter(|m| m.role == Role::User)
+            .map(|m| m.text_content())
+            .collect();
+        assert_eq!(seen_user, vec!["user", "A", "B", "C"]);
+        let history: Vec<String> = messages.iter().map(|m| m.text_content()).collect();
+        assert_eq!(history, vec!["user", "A", "B", "C", "answer"]);
+        let announced: Vec<String> = events
+            .iter()
+            .filter_map(|e| match e {
+                AgentEvent::Message {
+                    message,
+                    usage: None,
+                } => Some(message.text_content()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(announced, vec!["A", "B", "C"]);
+        assert!(
+            queue.drain().is_empty(),
+            "the queue is drained exactly once"
+        );
+    }
+
+    #[test]
+    fn drain_user_messages_before_stop_picks_up_what_was_queued_mid_turn() {
+        // Text queued while the answer was being produced misses the request in
+        // flight but is not stranded: the would-stop boundary stages it and the
+        // run continues with one more request (ADR-0033 D3).
+        let queue = UserMessageQueue::new();
+        let mut phases = PhaseHooks::default();
+        {
+            let q = queue.clone();
+            let mut fired = false;
+            phases
+                .after_chat
+                .push(AfterChat(Box::new(move |_s, _st, _a| {
+                    if !fired {
+                        fired = true;
+                        q.push("LATE").expect("push");
+                    }
+                    Ok(HookAction::Continue)
+                })));
+        }
+        phases
+            .before_stop
+            .push(drain_user_messages_before_stop(queue.clone()));
+        let mut p = FakeProvider::new(vec![
+            vec![t("first answer"), done_stop()],
+            vec![t("second answer"), done_stop()],
+        ]);
+        let tools: [Tool; 0] = [];
+        let (messages, stop, _) = run_with_phases(
+            &mut p,
+            &tools,
+            RunConfig::default(),
+            &CancelToken::new(),
+            &default_system(),
+            vec![AgentMessage::text(Role::User, "user")],
+            &mut phases,
+        )
+        .unwrap();
+        assert_eq!(stop, StopReason::Completed);
+        assert_eq!(p.calls, 2);
+        let first: Vec<String> = p.seen[0]
+            .iter()
+            .filter(|m| m.role == Role::User)
+            .map(|m| m.text_content())
+            .collect();
+        assert_eq!(first, vec!["user"], "the request in flight is untouched");
+        let second: Vec<String> = p.seen[1]
+            .iter()
+            .filter(|m| m.role == Role::User)
+            .map(|m| m.text_content())
+            .collect();
+        assert_eq!(second, vec!["user", "LATE"]);
+        let history: Vec<String> = messages.iter().map(|m| m.text_content()).collect();
+        assert_eq!(
+            history,
+            vec!["user", "first answer", "LATE", "second answer"]
+        );
+        assert!(queue.drain().is_empty());
+    }
+
+    // --- staged text survives an abort (ADR-0033 D2) -----------------------
+
+    /// The `Message` events in `events`, in order, as (text, carried usage):
+    /// what the sink announced as history.
+    fn announced_messages(events: &[AgentEvent]) -> Vec<(String, bool)> {
+        events
+            .iter()
+            .filter_map(|e| match e {
+                AgentEvent::Message { message, usage } => {
+                    Some((message.text_content(), usage.is_some()))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// History as plain texts, the shape every staging test asserts on.
+    fn history_texts(messages: &[AgentMessage]) -> Vec<String> {
+        messages.iter().map(|m| m.text_content()).collect()
+    }
+
+    #[test]
+    fn a_pre_turn_abort_keeps_what_the_phase_staged() {
+        // A phase that stages text and then aborts must not swallow it: the
+        // text already left the hook, so it enters history and the event
+        // stream before the run stops (the spec's "bounded, not lossy" rule).
+        let mut phases = PhaseHooks::default();
+        phases.pre_turn.push(PreTurn(Box::new(|_s, st| {
+            st.stage_user_message("STAGED::pre_turn");
+            Ok(HookAction::Continue)
+        })));
+        phases.pre_turn.push(PreTurn(Box::new(|_s, _st| {
+            Ok(HookAction::Abort {
+                reason: "veto".to_string(),
+            })
+        })));
+        let mut p = FakeProvider::new(vec![vec![t("never"), done_stop()]]);
+        let tools: [Tool; 0] = [];
+        let (messages, stop, events) = run_with_phases(
+            &mut p,
+            &tools,
+            RunConfig::default(),
+            &CancelToken::new(),
+            &default_system(),
+            vec![AgentMessage::text(Role::User, "user")],
+            &mut phases,
+        )
+        .unwrap();
+        assert_eq!(stop, StopReason::Completed);
+        assert_eq!(p.calls, 0, "a pre_turn abort skips the loop");
+        assert_eq!(
+            history_texts(&messages),
+            vec!["user", "STAGED::pre_turn"],
+            "the staged message stays in history"
+        );
+        assert_eq!(
+            announced_messages(&events),
+            vec![("STAGED::pre_turn".to_string(), false)],
+            "and the sink announced it"
+        );
+    }
+
+    #[test]
+    fn a_pre_chat_abort_keeps_what_a_later_hook_aborted_over() {
+        // One hook stages, a sibling aborts: the abort ends the run before the
+        // gated request, but not at the staged text's expense.
+        let mut phases = PhaseHooks::default();
+        phases.pre_chat.push(PreChat(Box::new(|_s, st| {
+            st.stage_user_message("STAGED::pre_chat");
+            Ok(HookAction::Continue)
+        })));
+        phases.pre_chat.push(PreChat(Box::new(|_s, _st| {
+            Ok(HookAction::Abort {
+                reason: "cut".to_string(),
+            })
+        })));
+        let mut p = FakeProvider::new(vec![vec![t("never"), done_stop()]]);
+        let tools: [Tool; 0] = [];
+        let (messages, stop, events) = run_with_phases(
+            &mut p,
+            &tools,
+            RunConfig::default(),
+            &CancelToken::new(),
+            &default_system(),
+            vec![AgentMessage::text(Role::User, "user")],
+            &mut phases,
+        )
+        .unwrap();
+        assert_eq!(stop, StopReason::Completed);
+        assert_eq!(p.calls, 0, "the gated request never runs");
+        assert_eq!(history_texts(&messages), vec!["user", "STAGED::pre_chat"]);
+        assert_eq!(
+            announced_messages(&events),
+            vec![("STAGED::pre_chat".to_string(), false)]
+        );
+    }
+
+    #[test]
+    fn an_after_chat_abort_keeps_what_the_phase_staged() {
+        // The abort vetoes the assistant message, not the text the phase had
+        // already staged for the sink.
+        let mut phases = PhaseHooks::default();
+        phases.after_chat.push(AfterChat(Box::new(|_s, st, _a| {
+            st.stage_user_message("STAGED::after_chat");
+            Ok(HookAction::Continue)
+        })));
+        phases.after_chat.push(AfterChat(Box::new(|_s, _st, _a| {
+            Ok(HookAction::Abort {
+                reason: "veto".to_string(),
+            })
+        })));
+        let mut p = FakeProvider::new(vec![vec![t("vetoed answer"), done_stop()]]);
+        let tools: [Tool; 0] = [];
+        let (messages, stop, events) = run_with_phases(
+            &mut p,
+            &tools,
+            RunConfig::default(),
+            &CancelToken::new(),
+            &default_system(),
+            vec![AgentMessage::text(Role::User, "user")],
+            &mut phases,
+        )
+        .unwrap();
+        assert_eq!(stop, StopReason::Completed);
+        assert_eq!(p.calls, 1);
+        assert_eq!(
+            history_texts(&messages),
+            vec!["user", "STAGED::after_chat"],
+            "the vetoed answer is dropped, the staged message is not"
+        );
+        assert_eq!(
+            announced_messages(&events),
+            vec![("STAGED::after_chat".to_string(), false)]
+        );
+    }
+
+    #[test]
+    fn a_post_iteration_abort_keeps_what_the_phase_staged() {
+        // The batch landed, the phase staged a message, a later hook aborted:
+        // the message still follows the tool results in history.
+        let mut phases = PhaseHooks::default();
+        phases.post_iteration.push(PostIteration(Box::new(|_s, st| {
+            st.stage_user_message("STAGED::post_iteration");
+            Ok(HookAction::Continue)
+        })));
+        phases
+            .post_iteration
+            .push(PostIteration(Box::new(|_s, _st| {
+                Ok(HookAction::Abort {
+                    reason: "budget".to_string(),
+                })
+            })));
+        let mut p = FakeProvider::new(tool_script());
+        let tools = [weather_tool()];
+        let (messages, stop, events) = run_with_phases(
+            &mut p,
+            &tools,
+            RunConfig::default(),
+            &CancelToken::new(),
+            &default_system(),
+            vec![AgentMessage::text(Role::User, "user")],
+            &mut phases,
+        )
+        .unwrap();
+        assert_eq!(stop, StopReason::Completed);
+        assert_eq!(p.calls, 1, "the aborted run makes no second request");
+        let history = history_texts(&messages);
+        assert_eq!(
+            history.last().map(String::as_str),
+            Some("STAGED::post_iteration")
+        );
+        assert!(
+            messages.iter().any(|m| m.role() == &Role::Tool),
+            "the staged message follows the batch's tool result"
+        );
+        assert!(
+            announced_messages(&events).contains(&("STAGED::post_iteration".to_string(), false)),
+            "the sink announced the staged message"
+        );
+    }
+
+    #[test]
+    fn a_before_stop_abort_keeps_what_the_phase_staged() {
+        // Staging at the would-stop boundary buys a continuation; an abort in
+        // the same phase stops the run — and still delivers what was staged.
+        let mut phases = PhaseHooks::default();
+        phases.before_stop.push(BeforeStop(Box::new(|_s, st| {
+            st.stage_user_message("STAGED::before_stop");
+            Ok(HookAction::Continue)
+        })));
+        phases.before_stop.push(BeforeStop(Box::new(|_s, _st| {
+            Ok(HookAction::Abort {
+                reason: "cut".to_string(),
+            })
+        })));
+        let mut p = FakeProvider::new(vec![
+            vec![t("answer"), done_stop()],
+            vec![t("never"), done_stop()],
+        ]);
+        let tools: [Tool; 0] = [];
+        let (messages, stop, events) = run_with_phases(
+            &mut p,
+            &tools,
+            RunConfig::default(),
+            &CancelToken::new(),
+            &default_system(),
+            vec![AgentMessage::text(Role::User, "user")],
+            &mut phases,
+        )
+        .unwrap();
+        assert_eq!(stop, StopReason::Completed);
+        assert_eq!(p.calls, 1, "the abort ends the run");
+        assert_eq!(
+            history_texts(&messages),
+            vec!["user", "answer", "STAGED::before_stop"],
+            "the staged message follows the answer it succeeded"
+        );
+        assert_eq!(
+            announced_messages(&events),
+            vec![
+                ("answer".to_string(), true),
+                ("STAGED::before_stop".to_string(), false),
+            ]
+        );
+    }
+
+    #[test]
+    fn an_after_turn_staging_reaches_history_before_the_stop_event() {
+        // `stage_user_message`'s rustdoc says staging is the only way a hook
+        // puts user text into the run — `after_turn` included, so the kernel
+        // flushes it there too, before the terminal `Stop` event.
+        let mut phases = PhaseHooks::default();
+        phases.after_turn.push(AfterTurn(Box::new(|_s, st, _stop| {
+            st.stage_user_message("STAGED::after_turn");
+            Ok(())
+        })));
+        let mut p = FakeProvider::new(vec![vec![t("answer"), done_stop()]]);
+        let tools: [Tool; 0] = [];
+        let (_messages_before_stop, stop, events) = run_with_phases(
+            &mut p,
+            &tools,
+            RunConfig::default(),
+            &CancelToken::new(),
+            &default_system(),
+            vec![AgentMessage::text(Role::User, "user")],
+            &mut phases,
+        )
+        .unwrap();
+        assert_eq!(stop, StopReason::Completed);
+        let history = history_texts(&_messages_before_stop);
+        assert_eq!(
+            history.last().map(String::as_str),
+            Some("STAGED::after_turn"),
+            "the returned history carries the staged message"
+        );
+        let staged_at = events
+            .iter()
+            .position(|e| {
+                matches!(e, AgentEvent::Message { message, .. }
+                    if message.text_content() == "STAGED::after_turn")
+            })
+            .expect("the sink announced the staged message");
+        let stop_at = events
+            .iter()
+            .position(|e| matches!(e, AgentEvent::Stop(_)))
+            .expect("the run emits one Stop event");
+        assert!(
+            staged_at < stop_at,
+            "the staged message is announced before the run's Stop event"
         );
     }
 }

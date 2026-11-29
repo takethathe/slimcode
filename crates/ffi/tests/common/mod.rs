@@ -916,3 +916,37 @@ pub fn await_prompt(
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// Ticket 05 (FFI part): the steering / follow-up wrappers.
+// ---------------------------------------------------------------------------
+//
+// Appended after the ticket-06 block — the same additive rule: nothing above
+// this line changes.
+
+use slimcode_ffi::abi::steering as steering_abi;
+
+/// `slimcode_session_steer(handle, text)` — `0` accepted, `-1` error (the
+/// reason is in [`last_error`]).
+pub fn steer(handle: *mut c_void, text: &str) -> i32 {
+    let text = CString::new(text).expect("steer text has no interior NUL");
+    unsafe { steering_abi::slimcode_session_steer(handle, text.as_ptr()) }
+}
+
+/// `slimcode_session_follow_up(handle, text)` — `0` accepted, `-1` error.
+pub fn follow_up(handle: *mut c_void, text: &str) -> i32 {
+    let text = CString::new(text).expect("follow-up text has no interior NUL");
+    unsafe { steering_abi::slimcode_session_follow_up(handle, text.as_ptr()) }
+}
+
+/// `slimcode_session_clear_pending(handle)` parsed as
+/// `{"steering":[…],"follow_up":[…]}`; `None` for the NULL return (assert on
+/// [`last_error`] separately).
+pub fn clear_pending(handle: *mut c_void) -> Option<serde_json::Value> {
+    let pointer = unsafe { steering_abi::slimcode_session_clear_pending(handle) };
+    let text = take_string(pointer)?;
+    Some(
+        serde_json::from_str(&text)
+            .unwrap_or_else(|e| panic!("clear_pending produced non-JSON ({e}): {text}")),
+    )
+}

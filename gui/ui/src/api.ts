@@ -1,8 +1,10 @@
 import { Channel, invoke } from "@tauri-apps/api/core";
 import type {
   CompletionItem,
+  GuiQueueEvent,
   GuiSettings,
   GuiWireEvent,
+  PendingMessages,
   SessionInfo,
   SessionSnapshot,
 } from "./types";
@@ -21,7 +23,33 @@ export const api = {
   /** Ranked `/` completion candidates for the leading token (ADR-0026). */
   complete: (input: string): Promise<CompletionItem[]> =>
     invoke("complete", { input }),
-  cancel: (): Promise<void> => invoke("cancel"),
+  /**
+   * Stop the running turn. Resolves with the text that had been queued but not
+   * delivered, so the composer can refill instead of losing it.
+   */
+  cancel: (): Promise<PendingMessages> => invoke<PendingMessages>("cancel"),
+
+  /** Queue a steering message for the running turn (a full queue errors). */
+  steer: (text: string): Promise<void> =>
+    invoke("steer", { text }).then(() => undefined),
+
+  /** Queue a follow-up: answered once the agent would stop, same run. */
+  followUp: (text: string): Promise<void> =>
+    invoke("follow_up", { text }).then(() => undefined),
+
+  /** Withdraw every undelivered entry; the texts come back for the composer. */
+  clearPending: (): Promise<PendingMessages> =>
+    invoke<PendingMessages>("clear_pending"),
+
+  /**
+   * Subscribe to the queue channel: resolves with the current pending list and
+   * delivers every later change to `onEvent`.
+   */
+  subscribeQueue(onEvent: (event: GuiQueueEvent) => void): Promise<PendingMessages> {
+    const channel = new Channel<GuiQueueEvent>();
+    channel.onmessage = onEvent;
+    return invoke("subscribe_queue", { channel });
+  },
   getSettings: (): Promise<GuiSettings> => invoke("get_settings"),
   setSettings: (settings: GuiSettings): Promise<void> =>
     invoke("set_settings", { settings }),

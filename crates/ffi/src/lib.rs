@@ -31,7 +31,11 @@
 //! `slimcode_session_usage_json`, `slimcode_session_messages_json`. Ticket 04
 //! ([`abi::lifecycle`]): `slimcode_session_abort` (plus the `dispose` wake-up
 //! in [`handle`]). Ticket 06 ([`abi::compact`]):
-//! `slimcode_session_compact_now`.
+//! `slimcode_session_compact_now`. Ticket 05 ([`abi::steering`]):
+//! `slimcode_session_steer`, `slimcode_session_follow_up`,
+//! `slimcode_session_clear_pending` — the queued-user-input surface (ADR-0033),
+//! added without touching any of the thirteen symbols above it, so the ABI
+//! version stays 1.
 //!
 //! The crates 02–06 own are declared as empty placeholders on purpose: each of
 //! those tickets fills exactly one file, so their parallel branches never

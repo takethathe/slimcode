@@ -75,7 +75,8 @@ pub fn run_turn<P: Provider>(
     )
 }
 
-/// [`run_turn`] widened with the ADR-0031 seven-phase pipeline: the caller also
+/// [`run_turn`] widened with the ADR-0031 eight-phase (as revised by ADR-0033)
+/// pipeline: the caller also
 /// supplies a [`PhaseHooks`] bundle, which the runner threads through the loop,
 /// and an optional [`Tracer`] the kernel opens operand-call spans on. This is
 /// the seam the code preset (and a future bot host) registers its default phase

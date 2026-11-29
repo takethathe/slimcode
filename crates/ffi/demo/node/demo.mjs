@@ -54,6 +54,9 @@ const LIBRARY_DECLARATIONS = {
   slimcode_session_title: { arguments: ['pointer'], return: 'pointer' },
   slimcode_session_usage_json: { arguments: ['pointer'], return: 'pointer' },
   slimcode_session_messages_json: { arguments: ['pointer'], return: 'pointer' },
+  slimcode_session_steer: { arguments: ['pointer', 'string'], return: 'int32' },
+  slimcode_session_follow_up: { arguments: ['pointer', 'string'], return: 'int32' },
+  slimcode_session_clear_pending: { arguments: ['pointer'], return: 'pointer' },
   slimcode_last_error: { arguments: [], return: 'pointer' },
   slimcode_free_string: { arguments: ['pointer'], return: 'void' },
 };
@@ -108,6 +111,13 @@ function loadAbi(libraryPath) {
     usageJson: (handle) => parseState('usage_json', functions.slimcode_session_usage_json(handle)),
     messagesJson: (handle) =>
       parseState('messages_json', functions.slimcode_session_messages_json(handle)),
+    /** `steer(handle, text)` — 0 queued, -1 rejected (read `lastError()`). */
+    steer: (handle, text) => functions.slimcode_session_steer(handle, text),
+    /** `follow_up(handle, text)` — 0 queued, -1 rejected (read `lastError()`). */
+    followUp: (handle, text) => functions.slimcode_session_follow_up(handle, text),
+    /** `clear_pending(handle)` — `{ steering: [...], follow_up: [...] }`. */
+    clearPending: (handle) =>
+      parseState('clear_pending', functions.slimcode_session_clear_pending(handle)),
 
     /**
      * `next_event(handle, timeout_ms)` as a parsed event, or `null` for the
@@ -260,6 +270,27 @@ const ENDPOINT_SCRIPTS = {
   text: [
     { chunks: [sseText('Persisted.', 'stop'), sseUsage(10, 3, 13), SSE_DONE] },
     { chunks: [sseText('Appended.', 'stop'), sseUsage(20, 4, 24), SSE_DONE] },
+  ],
+  // Steering: the first reply drips, so the main thread's `steer` lands while
+  // the worker is still inside the turn; the steer is then picked up at the
+  // would-stop boundary and the same run takes one more request.
+  steer: [
+    {
+      gapMs: 300,
+      chunks: [sseText('First cut.'), sseText(' Finishing.', 'stop'), sseUsage(10, 3, 13), SSE_DONE],
+    },
+    { chunks: [sseText('Steered answer.', 'stop'), sseUsage(20, 4, 24), SSE_DONE] },
+  ],
+  // Follow-up: queued before the prompt, so it is answered only after the
+  // agent's first answer — a second request of the same turn.
+  follow: [
+    { chunks: [sseText('Working on it.', 'stop'), sseUsage(10, 3, 13), SSE_DONE] },
+    { chunks: [sseText('Answered the follow-up.', 'stop'), sseUsage(20, 4, 24), SSE_DONE] },
+  ],
+  // Withdrawal: only the prompt may reach the model — nothing that was
+  // withdrawn is delivered.
+  withdraw: [
+    { chunks: [sseText('Only the prompt.', 'stop'), sseUsage(10, 3, 13), SSE_DONE] },
   ],
 };
 
@@ -954,7 +985,243 @@ async function main(libraryPath) {
     });
 
     // -----------------------------------------------------------------------
-    // Segment 5 — the structured error path for bad options.
+    // Segment 5 — steering, follow-up and withdrawal (ticket 05): queued user
+    // input over the ABI, driven from a thread that does not own the turn.
+    // -----------------------------------------------------------------------
+    await runSegment(
+      'steering / follow-up / clear_pending: queued user input over the ABI',
+      async () => {
+        // -- steering a running turn from this thread ------------------------
+        const STEER_TEXT = 'also check the tests';
+        const session = abi.create(options('steer', { persist: false }));
+        check('create() returns a handle', session !== NULL && session > 0n, `got ${session}`);
+        if (session === NULL) {
+          throw new Error(`create failed: ${abi.lastError() ?? 'no error message'}`);
+        }
+
+        let steerCalls = 0;
+        let steerLandedInFlight = false;
+        let steerCode = null;
+        let steerError = null;
+        const steered = await playTurn(abi, libraryPath, session, 'start the turn', {
+          onEvent: (event, { workerDone }) => {
+            printEvent(event);
+            if (steerCalls === 0 && event.kind === 'text' && event.text === 'First cut.') {
+              // The worker is parked in the provider read, so this is exactly the
+              // mid-turn keystroke a host turns into a steering message.
+              steerLandedInFlight = !workerDone;
+              steerCalls += 1;
+              steerCode = abi.steer(session, STEER_TEXT);
+              steerError = abi.lastError();
+            }
+          },
+        });
+        check(
+          'steer() was accepted from this thread while the worker was still in prompt',
+          steerCalls === 1 && steerLandedInFlight && steerCode === 0 && steerError === null,
+          JSON.stringify({ steerCalls, steerLandedInFlight, steerCode, steerError }),
+        );
+        check(
+          'the steered turn still completed as one run',
+          steered.code === 0 &&
+            steered.events.filter((event) => event.kind === 'turn_finished').length === 1,
+          `code ${steered.code}${steered.error ? ` — ${steered.error}` : ''}`,
+        );
+
+        const steerMessages = steered.events
+          .filter((event) => event.kind === 'message')
+          .map((event) => `${event.message.role}:${messageText(event.message)}`);
+        check(
+          'the steer arrived as an ordinary user message between the two answers',
+          steerMessages.join('|') ===
+            [
+              'user:start the turn',
+              'assistant:First cut. Finishing.',
+              `user:${STEER_TEXT}`,
+              'assistant:Steered answer.',
+            ].join('|'),
+          JSON.stringify(steerMessages),
+        );
+
+        const steerRequests = endpoint.requests.filter((request) => request.scenario === 'steer');
+        const steerBodies = steerRequests.map((request) =>
+          JSON.parse(request.body).messages.map(requestContent),
+        );
+        check(
+          'the request in flight never saw the steer, the next one carried it',
+          steerBodies.length === 2 &&
+            !steerBodies[0].includes(STEER_TEXT) &&
+            steerBodies[1].includes(STEER_TEXT),
+          JSON.stringify(steerBodies),
+        );
+
+        const steerHistory = abi.messagesJson(session);
+        check(
+          'the delivered steer sits in the history like any other user message',
+          steerHistory.filter((message) => messageText(message) === STEER_TEXT).length === 1,
+          JSON.stringify(steerHistory),
+        );
+        abi.dispose(session);
+
+        // -- a follow-up queued before the prompt ---------------------------
+        const FOLLOW_UP_TEXT = 'and then summarize it';
+        const followSession = abi.create(options('follow', { persist: false }));
+        check(
+          'create() returns a handle',
+          followSession !== NULL && followSession > 0n,
+          `got ${followSession}`,
+        );
+        if (followSession === NULL) {
+          throw new Error(`create failed: ${abi.lastError() ?? 'no error message'}`);
+        }
+        check(
+          'follow_up() queues before the prompt',
+          abi.followUp(followSession, FOLLOW_UP_TEXT) === 0 && abi.lastError() === null,
+          String(abi.lastError()),
+        );
+        const followed = await playTurn(abi, libraryPath, followSession, 'do the thing', {
+          onEvent: printEvent,
+        });
+        check(
+          'the follow-up was answered by the same run (one stop, one turn_finished)',
+          followed.code === 0 &&
+            followed.events.filter((event) => event.kind === 'stop').length === 1 &&
+            followed.events.filter((event) => event.kind === 'turn_finished').length === 1,
+          `code ${followed.code}${followed.error ? ` — ${followed.error}` : ''}`,
+        );
+        const followMessages = followed.events
+          .filter((event) => event.kind === 'message')
+          .map((event) => `${event.message.role}:${messageText(event.message)}`);
+        check(
+          'the follow-up came after the agent\'s first answer',
+          followMessages.join('|') ===
+            [
+              'user:do the thing',
+              'assistant:Working on it.',
+              `user:${FOLLOW_UP_TEXT}`,
+              'assistant:Answered the follow-up.',
+            ].join('|'),
+          JSON.stringify(followMessages),
+        );
+        const followBodies = endpoint.requests
+          .filter((request) => request.scenario === 'follow')
+          .map((request) => JSON.parse(request.body).messages.map(requestContent));
+        check(
+          'the follow-up reached the model only on the second request',
+          followBodies.length === 2 &&
+            !followBodies[0].includes(FOLLOW_UP_TEXT) &&
+            followBodies[1].includes(FOLLOW_UP_TEXT),
+          JSON.stringify(followBodies),
+        );
+        abi.dispose(followSession);
+
+        // -- withdrawal: clear_pending hands the text back ------------------
+        const withdrawSession = abi.create(options('withdraw', { persist: false }));
+        check(
+          'create() returns a handle',
+          withdrawSession !== NULL && withdrawSession > 0n,
+          `got ${withdrawSession}`,
+        );
+        if (withdrawSession === NULL) {
+          throw new Error(`create failed: ${abi.lastError() ?? 'no error message'}`);
+        }
+        const queueableSteers = ['withdraw-steer-a', 'withdraw-steer-b'];
+        const queueableFollowUp = 'withdraw-follow-a';
+        check(
+          'steer() accepts two entries in push order',
+          queueableSteers.every((text) => abi.steer(withdrawSession, text) === 0),
+          String(abi.lastError()),
+        );
+        check(
+          'follow_up() accepts one entry',
+          abi.followUp(withdrawSession, queueableFollowUp) === 0,
+          String(abi.lastError()),
+        );
+        const pending = abi.clearPending(withdrawSession);
+        check(
+          'clear_pending hands both queues back in push order',
+          canonical(pending) ===
+            canonical({ steering: queueableSteers, follow_up: [queueableFollowUp] }),
+          JSON.stringify(pending),
+        );
+        check(
+          'a second clear_pending finds both queues empty',
+          canonical(abi.clearPending(withdrawSession)) ===
+            canonical({ steering: [], follow_up: [] }),
+          JSON.stringify(abi.clearPending(withdrawSession)),
+        );
+
+        const withdrawTurn = await playTurn(abi, libraryPath, withdrawSession, 'only this question', {
+          onEvent: printEvent,
+        });
+        check(
+          'the turn after the withdrawal completed',
+          withdrawTurn.code === 0,
+          `code ${withdrawTurn.code}${withdrawTurn.error ? ` — ${withdrawTurn.error}` : ''}`,
+        );
+        const withdrawTexts = JSON.parse(
+          endpoint.requests.find((request) => request.scenario === 'withdraw').body,
+        ).messages.map(requestContent);
+        check(
+          'nothing withdrawn reached the model',
+          withdrawTexts.includes('only this question') &&
+            [...queueableSteers, queueableFollowUp].every((text) => !withdrawTexts.includes(text)),
+          JSON.stringify(withdrawTexts),
+        );
+        const withdrawHistory = JSON.stringify(abi.messagesJson(withdrawSession));
+        check(
+          'nothing withdrawn entered history either',
+          !withdrawHistory.includes('withdraw-'),
+          withdrawHistory,
+        );
+
+        // -- the bounded queue: 64 per queue, then an explicit error --------
+        let accepted = 0;
+        for (let index = 0; index < 64; index += 1) {
+          if (abi.steer(withdrawSession, `filler-${index}`) === 0) accepted += 1;
+        }
+        const overflow = abi.steer(withdrawSession, 'one too many');
+        const overflowReason = abi.lastError();
+        check(
+          'the queue accepts exactly 64 entries, then errors naming the capacity',
+          accepted === 64 &&
+            overflow === -1 &&
+            typeof overflowReason === 'string' &&
+            overflowReason.includes('64'),
+          JSON.stringify({ accepted, overflow, overflowReason }),
+        );
+        const flushed = abi.clearPending(withdrawSession);
+        check(
+          'clear_pending hands all 64 back — nothing was dropped silently',
+          flushed.steering.length === 64 &&
+            flushed.steering[0] === 'filler-0' &&
+            flushed.steering[63] === 'filler-63' &&
+            flushed.follow_up.length === 0,
+          JSON.stringify({ count: flushed.steering.length, first: flushed.steering[0] }),
+        );
+
+        // -- a disposed handle cannot swallow text --------------------------
+        abi.dispose(withdrawSession);
+        const disposedSteer = abi.steer(withdrawSession, 'too late');
+        const disposedReason = abi.lastError();
+        const disposedFollowUp = abi.followUp(withdrawSession, 'too late');
+        const disposedPending = abi.takeString(
+          abi.raw.slimcode_session_clear_pending(withdrawSession),
+        );
+        check(
+          'a disposed handle rejects steer / follow_up / clear_pending',
+          disposedSteer === -1 &&
+            disposedFollowUp === -1 &&
+            disposedPending === null &&
+            typeof disposedReason === 'string' &&
+            disposedReason.length > 0,
+          JSON.stringify({ disposedSteer, disposedFollowUp, disposedPending, disposedReason }),
+        );
+      },
+    );
+
+    // -----------------------------------------------------------------------
+    // Segment 6 — the structured error path for bad options.
     // -----------------------------------------------------------------------
     await runSegment('bad options: NULL + last_error for malformed / unknown-field JSON', async () => {
       const malformed = abi.createJson('{');

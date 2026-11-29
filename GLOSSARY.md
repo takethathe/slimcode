@@ -5,8 +5,22 @@ slimcode is a Rust coding-agent CLI: a prompt runs a read/write/edit/bash/grep/f
 ## Language
 
 **Prompt**:
-A single user input submitted to the agent for one turn. A prompt may span multiple lines (a multi-line prompt).
+A single user input submitted to the agent for one turn. A prompt may span multiple lines (a multi-line prompt). Distinct from a **Steering message** and a **Follow-up message**: those are queued into a turn already running, while a prompt starts one.
 _Avoid_: input, question
+
+**Steering message**:
+A user message queued while a turn is running and delivered to the model before its next provider
+request; it never interrupts a request already in flight. It is also picked up at the would-stop
+boundary and, if it never reaches either, demoted into the follow-up queue at the turn's end. It
+enters **Message history** exactly like a **Prompt**.
+_Avoid_: injection, injected prompt, mid-turn prompt
+
+**Follow-up message**:
+A user message queued while a turn is running and delivered only when the agent would otherwise
+stop, continuing the same turn with one more iteration instead of waiting for a new **Prompt**. It
+enters **Message history** exactly like a **Prompt**, and it is where a **Steering message** that
+outlived its turn waits.
+_Avoid_: queued prompt, next-turn prompt, follow-up prompt
 
 **Command**:
 A `/xxx` control instruction in an interactive frontend (currently the TUI), e.g. `/session`; distinct from a Prompt.
@@ -144,9 +158,13 @@ _Avoid_: hook, component, service
 **Phase hook**:
 A cross-cutting seam at one of the loop's boundaries where a host registers behavior — it receives the
 run's mutable state and may rewrite the message list about to enter history, veto or skip a tool call,
-or abort the run. The boundaries are the seven turn phases (pre-turn, pre-chat, after-chat, pre-tool,
-after-tool, post-iteration, after-turn); multiple hooks attach to one phase and run in order. The
-loop's own turn maintenance — assembling context, calling the provider, appending and persisting
+stage a user message, or abort the run. The boundaries are the eight turn phases (pre-turn, pre-chat,
+after-chat, pre-tool, after-tool, post-iteration, before-stop, after-turn); multiple hooks attach to
+one phase and run in order. `before_stop` is the would-stop boundary — it runs once per would-stop
+boundary, where the model returned a final answer and the loop would otherwise end, and the run
+continues only if the phase staged a user message. Staged text is the kernel's to flush: a hook
+never pushes user messages into history itself, and a phase's abort never discards what it staged.
+The loop's own turn maintenance — assembling context, calling the provider, appending and persisting
 results — belongs to the skeleton and its Operands, not to a phase hook; a host may nonetheless
 register a hook that rewrites that history, overriding the default. slimcode wires its defaults across
 the seam that fits each: cross-cutting veto/rewrite as phase hooks, the provider and tool execution as
@@ -160,7 +178,9 @@ Engine with the coding-agent bundle (context files, skills, JSONL persistence, t
 the eight tools) and is behavior-identical to today's slimcode; a **bot preset** swaps in the
 bot bundle (memory and runtime-context injection, governance, rollback, consolidation, channel
 broadcast, trace). The two kinds are one Engine differing only in which defaults are wired into its
-seams.
+seams. The SDK's own `AgentSession` is neither bundle verbatim: it assembles `Preset::Custom` —
+the code hooks plus the steering adapters plus the app layer's follow-up hook — so `Preset::Code`
+stays the public "code defaults only" constructor for hosts.
 _Avoid_: profile, mode, config
 
 **Event bus**:
@@ -264,7 +284,7 @@ The recent messages a compaction deliberately preserves alongside its CompactSum
 _Avoid_: recent window, kept messages (verbose), tail (bare — collides with a torn log tail)
 
 **Message history**:
-The conversation messages of a Session (`session.messages`), restorable through the Session picker. The system prompt is not part of it: it is assembled per request and never stored.
+The conversation messages of a Session (`session.messages`), restorable through the Session picker. A delivered **Steering message** or **Follow-up message** is an ordinary entry here — it carries no tag, so a replay cannot tell it from a **Prompt**. The system prompt is not part of it: it is assembled per request and never stored.
 _Avoid_: history (bare — collides with input history)
 
 **Todo list**:
@@ -417,11 +437,11 @@ The TUI's own display vocabulary: what the CLI's TUI adapter produces from a Dis
 _Avoid_: view model, ui event, display item
 
 **Effect**:
-The reducer's intent vocabulary: the only thing `App::handle_key` produces (submit this prompt, the user typed this `/` command, quit, cancel). It carries no semantics — `Command { name, arg }` means "the user asked for this command", not what it does; the CLI's UiHandler answers it (ADR-0013 D3).
+The reducer's intent vocabulary: the only thing `App::handle_key` produces (submit this prompt, the user typed this `/` command, quit, cancel, steer the running turn with this text, queue this text as a follow-up). `Effect::Steer(String)` and `Effect::FollowUp(String)` carry the intent, not the outcome: the front end queues them through `UiHandler::steer` / `UiHandler::follow_up` while a turn runs, because a concurrent `prompt` is refused. It carries no semantics — `Command { name, arg }` means "the user asked for this command", not what it does; the CLI's UiHandler answers it (ADR-0013 D3).
 _Avoid_: action, command, event
 
 **UiHandler**:
-The runtime seam the CLI implements and the TUI library drives: answers Effects on the UI thread (`on_effect`), runs one turn on the library's worker thread (`submit`), and cancels a running turn (`cancel`). The library owns the frame loop, the render-item channel and the worker thread; the handler owns everything that decides what should happen.
+The runtime seam the CLI implements and the TUI library drives: answers Effects on the UI thread (`on_effect`), runs one turn on the library's worker thread (`submit`), cancels a running turn (`cancel`), queues a **Steering message** (`steer`) or a **Follow-up message** (`follow_up`) for the running turn from the frame loop — both must not wait on the session lock, and an `Err` hands the text back to the composer — and withdraws every undelivered queued message (`withdraw_pending`), whose text the frame loop drops from the transcript and puts back in the composer. The library owns the frame loop, the render-item channel and the worker thread; the handler owns everything that decides what should happen.
 _Avoid_: controller, application, backend
 
 **CompletionProvider**:
@@ -433,7 +453,7 @@ A semantic color-token system (accent, border, borderAccent, muted, dim, userMes
 _Avoid_: palette, colors, style sheet
 
 **Entry**:
-One item of the TUI's transcript model: the startup header, a boxed user prompt, an assistant text block, a thinking block, a tool block (paired start/result, with a status colour), a notice, or an error. Consecutive streamed fragments of the same kind merge into the last Entry of that kind. An Entry is not a markdown block: one Entry may render as several markdown blocks, and the transcript separates Entries while the markdown renderer separates the blocks inside one.
+One item of the TUI's transcript model: the startup header, a boxed user prompt, an assistant text block, a thinking block, a tool block (paired start/result, with a status colour), a pending line, a notice, or an error. A pending line is the queued-but-undelivered state of a **Steering message** or **Follow-up message**: one dim italic `queued steering: …` / `queued follow-up: …` line (continuation lines indented) at the transcript position it was typed in, which turns into an ordinary user-prompt block in place once the message is delivered; `Esc` drops it and hands the text back to the composer. Consecutive streamed fragments of the same kind merge into the last Entry of that kind. An Entry is not a markdown block: one Entry may render as several markdown blocks, and the transcript separates Entries while the markdown renderer separates the blocks inside one.
 _Avoid_: row, line, message (a Message is model-facing; an Entry is rendered)
 
 **Transcript**:
@@ -499,10 +519,14 @@ _Avoid_: library, embedding API
 **AgentSession**:
 The SDK's conversation object returned by `create_agent_session`: `prompt` (one synchronous,
 single-flight agent turn returning `StopReason`; a concurrent `prompt` fails with "a turn is
-already running"), `subscribe` (event listener + `Unsubscribe`), `abort` (cross-thread cancel via
-the shared `CancelToken`, never waiting on the session lock), `dispose` (rejects later prompts with
-"session is disposed", cancels an in-flight turn, and clears every listener), and read-only
-accessors (`messages` / `session_id` / `title` / `usage`). It reuses the same `Session` data
+already running"), `steer` (queue a **Steering message** for the running turn) and `follow_up`
+(queue a **Follow-up message**), both callable from any thread without touching the session lock,
+`clear_pending` (withdraw both queues and hand the unwritten text back, so a front end can refill
+its composer), `subscribe` (event listener + `Unsubscribe`), `abort` (cross-thread cancel via
+the shared `CancelToken`, never waiting on the session lock), `dispose` (rejects later `prompt` /
+`steer` / `follow_up` with "session is disposed", cancels an in-flight turn, clears every listener
+and **drops** both pending queues — the one silent loss path, because it is an explicit teardown),
+and read-only accessors (`messages` / `session_id` / `title` / `usage`). It reuses the same `Session` data
 structure the CLI/TUI use; `persist: false` keeps it purely in memory. Distinct from `Session` (the
 CLI/TUI's conversation unit) — an `AgentSession` is the programmatic equivalent on the SDK side, and
 in the thin-shell CLI it *is* the current conversation object (created, switched and disposed by
@@ -555,10 +579,11 @@ is the written-once contract (signatures, return codes,
 `timeout_ms` semantics, handle lifetime, ownership, threading, ABI version), and the crate
 depends on `slimcode-sdk` only. A host drives slimcode from Node ≥ 26 (built-in `node:ffi`) or
 Python (ctypes/cffi) — no subprocess, no terminal parsing. The FFI slice landed the whole ABI
-(all 13 symbols: `abi_version` / `create` / `prompt` / `next_event` / `compact_now` / `abort` /
-`dispose` / `session_id` / `title` / `usage_json` / `messages_json` / `last_error` /
-`free_string`), and its acceptance evidence is the zero-dependency Node demo under
-`crates/ffi/demo/` (ADR-0023). One handle = one session; `dispose` invalidates the pointer.
+(all 16 symbols: `abi_version` / `create` / `prompt` / `next_event` / `compact_now` / `abort` /
+`steer` / `follow_up` / `clear_pending` / `dispose` / `session_id` / `title` / `usage_json` /
+`messages_json` / `last_error` / `free_string`), and its acceptance evidence is the
+zero-dependency Node demo under `crates/ffi/demo/` (ADR-0023). One handle = one session;
+`dispose` invalidates the pointer and drops the pending queues.
 _Avoid_: bindings, addon, extension module
 
 **FFI 事件队列 (FFI event queue)**:

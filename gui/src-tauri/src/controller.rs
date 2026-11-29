@@ -33,7 +33,7 @@ use slimcode_app::session::{SessionStore, project_key};
 use slimcode_app::skills::{
     CompletionScope, PreparedPrompt, SkillStore, complete_in, prepare_user_prompt,
 };
-use slimcode_app::{AgentMessage, StopReason, TokenUsage};
+use slimcode_app::{AgentMessage, Role, StopReason, TokenUsage};
 use slimcode_sdk::{AgentSession, AgentSessionOptions, create_agent_session};
 
 use crate::cards::{
@@ -41,7 +41,7 @@ use crate::cards::{
     transcript_digest,
 };
 use crate::settings::GuiSettings;
-use crate::wire::GuiWireEvent;
+use crate::wire::{GuiQueueEvent, GuiWireEvent, PendingKind, PendingMessages};
 
 /// The controller's lifecycle state (spec D4).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -186,6 +186,24 @@ struct ControllerInner {
     card_provider_factory: Option<CardProviderSeam>,
 }
 
+/// The sink the host pushes queue-state events into: the webview's `Channel`
+/// in production, a recorder in tests (the Card channel's pattern).
+pub type QueueSink = Arc<dyn Fn(GuiQueueEvent) + Send + Sync>;
+
+/// The pending-input mirror (ADR-0033 D3/D5) plus the webview's queue channel.
+///
+/// The SDK exposes no peek API, so the host records the text it queued and
+/// prunes each entry when the delivered user message arrives on the event
+/// stream. It carries a lock of its own — like [`CardController`]'s — because
+/// the turn worker prunes it from inside its event listener while a caller may
+/// hold [`AppController::inner`] and wait on the session lock; sharing one lock
+/// with `inner` would close that cycle.
+#[derive(Default)]
+struct QueueMirror {
+    pending: PendingMessages,
+    sink: Option<QueueSink>,
+}
+
 /// The pure-Rust host controller. `Send + Sync`, so Tauri can manage it as
 /// app state.
 pub struct AppController {
@@ -195,6 +213,8 @@ pub struct AppController {
     /// generator touches it on a stream of fragments while a turn may hold the
     /// session lock.
     cards: CardController,
+    /// The pending steering / follow-up entries this host queued (ticket 05).
+    queue: Arc<Mutex<QueueMirror>>,
 }
 
 impl AppController {
@@ -233,6 +253,7 @@ impl AppController {
                 card_provider_factory: None,
             })),
             cards: CardController::new(),
+            queue: Arc::new(Mutex::new(QueueMirror::default())),
         }
     }
 
@@ -263,8 +284,10 @@ impl AppController {
         ensure_session_locked(&mut inner)?;
         drop(inner);
         // A Card describes one session: the previous session's conclusions
-        // must never read as this one's (D2/D5).
+        // must never read as this one's (D2/D5). The same holds for pending
+        // input, which the disposed session took with it.
         self.cards.reseed();
+        self.reset_pending();
         Ok(())
     }
 
@@ -294,6 +317,7 @@ impl AppController {
         inner.session_settings_version = inner.settings_version;
         drop(inner);
         self.cards.reseed();
+        self.reset_pending();
         Ok(())
     }
 
@@ -342,6 +366,7 @@ impl AppController {
         }
         let session = Arc::clone(inner.session.as_ref().expect("session ensured"));
         let shared = Arc::clone(&self.inner);
+        let queue = Arc::clone(&self.queue);
         // A person talking to the agent wins over a background Card: the turn
         // cancels any generation in flight (ADR-0030 D4), without joining it.
         self.cards.cancel();
@@ -360,7 +385,7 @@ impl AppController {
             PreparedPrompt::Skill { model_text, .. } => model_text,
             PreparedPrompt::Prompt(text) => text,
         };
-        let worker = spawn_worker(session, shared, sink, move |session| {
+        let worker = spawn_worker(session, shared, queue, sink, move |session| {
             let reason = session.prompt(&text)?;
             if reason == StopReason::Completed
                 && let Some(config) = card_config
@@ -375,6 +400,12 @@ impl AppController {
         });
         inner.worker = Some(worker);
         inner.state = SessionState::Running;
+        drop(inner);
+        if settings_changed {
+            // The old session went with its queues: text queued against it is
+            // gone, so the webview must stop showing it.
+            self.reset_pending();
+        }
         Ok(())
     }
 
@@ -398,7 +429,8 @@ impl AppController {
         }
         let session = Arc::clone(inner.session.as_ref().expect("session ensured"));
         let shared = Arc::clone(&self.inner);
-        let worker = spawn_worker(session, shared, sink, |session| {
+        let queue = Arc::clone(&self.queue);
+        let worker = spawn_worker(session, shared, queue, sink, |session| {
             session.compact_now().map(|_| ())
         });
         inner.worker = Some(worker);
@@ -406,13 +438,102 @@ impl AppController {
         Ok(())
     }
 
-    /// Cancel the running turn from any thread: only calls `abort()` (touches
-    /// the shared cancel token; kills a running bash child) and never waits on
-    /// the session lock.
-    pub fn cancel(&self) {
+    /// Stop the running turn from any thread: `abort()` only flips the shared
+    /// cancel token (kills a running bash child) and never waits on the session
+    /// lock. The **undelivered** text this host queued is withdrawn in the same
+    /// call and handed back, so the composer can refill instead of the text
+    /// firing after an abort the person did not ask it to survive (ticket 05).
+    /// Entries the turn already delivered are in the transcript, not here.
+    pub fn cancel(&self) -> PendingMessages {
         if let Some(session) = self.lock().session.clone() {
             session.abort();
         }
+        self.clear_pending()
+    }
+
+    /// Queue a **steering message** for the running turn (ADR-0033 D3): the
+    /// composer's submit path while a turn runs, where a second `prompt` is
+    /// rejected. The text enters history as an ordinary user message before the
+    /// model's next request — or at the would-stop boundary when the agent is
+    /// already finishing — so nothing is lost; a full queue returns the SDK's
+    /// error instead of dropping it.
+    pub fn steer(&self, text: &str) -> Result<(), String> {
+        self.enqueue(PendingKind::Steering, text)
+    }
+
+    /// Queue a **follow-up message**: answered once the agent would otherwise
+    /// stop, inside the same run (ADR-0033 D4).
+    pub fn follow_up(&self, text: &str) -> Result<(), String> {
+        self.enqueue(PendingKind::FollowUp, text)
+    }
+
+    /// Queue one entry on the SDK handle, then record it for the webview. The
+    /// record follows the SDK's answer, so a rejected entry (full queue, or a
+    /// disposal that raced the push) leaves both sides unchanged and the caller
+    /// keeps its text.
+    fn enqueue(&self, kind: PendingKind, text: &str) -> Result<(), String> {
+        let session = {
+            let mut inner = self.lock();
+            if inner.state == SessionState::Disposed {
+                return Err("controller is disposed".to_string());
+            }
+            if inner.session.is_none() {
+                ensure_session_locked(&mut inner)?;
+            }
+            Arc::clone(inner.session.as_ref().expect("session ensured"))
+        };
+        // Outside the controller lock: `steer` / `follow_up` never wait on the
+        // turn's take/put lock, and nothing here may block a `get_session`.
+        // The mirror lock is taken *across* the push so the worker's listener
+        // cannot account for a delivery of this very text before it is
+        // recorded; the SDK's queue locks are never held across an emission, so
+        // no cycle exists.
+        let mut queue = self.queue();
+        match kind {
+            PendingKind::Steering => session.steer(text)?,
+            PendingKind::FollowUp => session.follow_up(text)?,
+        }
+        queue.pending.push(kind, text);
+        publish_pending(&queue);
+        Ok(())
+    }
+
+    /// Withdraw every entry that has not been delivered and return the texts
+    /// (the SDK's `clear_pending`, ADR-0033 D5). This is the authoritative
+    /// withdraw: the texts come back exactly as the SDK drained them, so a
+    /// steering entry demoted at an earlier turn's end is reported under
+    /// `follow_up` where it actually sits, and the mirror is emptied. Nothing
+    /// withdrawn is ever delivered.
+    pub fn clear_pending(&self) -> PendingMessages {
+        let session = self.lock().session.clone();
+        let withdrawn = session.map(|session| session.clear_pending());
+        let mut queue = self.queue();
+        queue.pending = PendingMessages::default();
+        publish_pending(&queue);
+        withdrawn
+            .map(|withdrawn| PendingMessages {
+                steering: withdrawn.steering,
+                follow_up: withdrawn.follow_up,
+            })
+            .unwrap_or_default()
+    }
+
+    /// The text this host queued and has not seen delivered: the queue
+    /// channel's snapshot (what a reloaded window starts from).
+    pub fn pending(&self) -> PendingMessages {
+        self.queue().pending.clone()
+    }
+
+    /// Attach the webview's queue channel (the Card channel's shape): the
+    /// return value is the current pending list, and every later change arrives
+    /// on `sink` as one whole-list event.
+    pub fn subscribe_queue(
+        &self,
+        sink: impl Fn(GuiQueueEvent) + Send + Sync + 'static,
+    ) -> PendingMessages {
+        let mut queue = self.queue();
+        queue.sink = Some(Arc::new(sink));
+        queue.pending.clone()
     }
 
     /// Hand the webview the Card channel (ADR-0030 D4): the return value is the
@@ -494,6 +615,7 @@ impl AppController {
         drop(inner);
         if switched {
             self.cards.reseed();
+            self.reset_pending();
         }
         Ok(())
     }
@@ -597,12 +719,35 @@ impl AppController {
         if let Some(worker) = worker {
             let _ = worker.join();
         }
+        // The session's queues went with it: a mirror that outlived the handle
+        // would let the webview show text nobody owns any more.
+        {
+            let mut queue = self.queue();
+            queue.pending = PendingMessages::default();
+            queue.sink = None;
+        }
         // A Card generation outlives no teardown: cancel and join it too.
         self.cards.dispose();
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, ControllerInner> {
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The pending-input mirror's guard (never held together with `inner`).
+    fn queue(&self) -> std::sync::MutexGuard<'_, QueueMirror> {
+        self.queue.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Forget the pending mirror after the session (and its queues) was
+    /// replaced, and tell the webview. Called with no other lock held.
+    fn reset_pending(&self) {
+        let mut queue = self.queue();
+        if queue.pending.is_empty() {
+            return;
+        }
+        queue.pending = PendingMessages::default();
+        publish_pending(&queue);
     }
 }
 
@@ -741,6 +886,7 @@ fn finish_worker(shared: Arc<Mutex<ControllerInner>>) {
 fn spawn_worker<S, O>(
     session: Arc<AgentSession>,
     shared: Arc<Mutex<ControllerInner>>,
+    queue: Arc<Mutex<QueueMirror>>,
     sink: S,
     op: O,
 ) -> std::thread::JoinHandle<()>
@@ -754,7 +900,17 @@ where
         let sink = Arc::new(sink);
         let sink_for_listener = Arc::clone(&sink);
         let unsubscribe = session.subscribe(move |event| {
-            sink_for_listener(GuiWireEvent::from(&event));
+            let wire = GuiWireEvent::from(&event);
+            // A delivered steering / follow-up entry is an ordinary user
+            // message (ADR-0033 D2), which is how the host learns the entry
+            // left its queue: the pending list must never keep showing text
+            // that is already in the transcript.
+            if let GuiWireEvent::Message { message, .. } = &wire
+                && message.role() == &Role::User
+            {
+                observe_delivered(&queue, &message.text_content());
+            }
+            sink_for_listener(wire);
         });
         let result = op(&session);
         // Call the returned `Unsubscribe` to remove this turn's listener: it
@@ -767,6 +923,26 @@ where
         }
         finish_worker(shared);
     })
+}
+
+/// Push the current pending list to the webview's queue channel (a no-op before
+/// anything subscribed). Called with the mirror's guard held, so the events
+/// leave in the order the mirror changed; the sink only encodes one channel
+/// message and cannot re-enter the controller.
+fn publish_pending(queue: &QueueMirror) {
+    if let Some(sink) = &queue.sink {
+        sink(GuiQueueEvent::from(&queue.pending));
+    }
+}
+
+/// Account for one delivered user message: the matching queued entry leaves the
+/// pending mirror (see [`PendingMessages::take_delivered`] for the matching
+/// rule).
+fn observe_delivered(queue: &Arc<Mutex<QueueMirror>>, text: &str) {
+    let mut queue = queue.lock().unwrap_or_else(|e| e.into_inner());
+    if queue.pending.take_delivered(text) {
+        publish_pending(&queue);
+    }
 }
 
 /// `SystemTime` → unix seconds, clamped to 0 for a pre-epoch clock.
@@ -1002,6 +1178,74 @@ mod tests {
         }
     }
 
+    /// A scripted provider whose `gate_on`-th `chat` call parks until released,
+    /// so a test can steer / queue / withdraw while that request is provably in
+    /// flight. It records the assembled message texts of every call, which is
+    /// what asserts "the model saw it" / "the model never saw it".
+    #[derive(Clone)]
+    struct GatedProvider {
+        script: Vec<Vec<Delta>>,
+        /// 1-based `chat` index that parks until `release`.
+        gate_on: usize,
+        started: Arc<AtomicBool>,
+        release: Arc<AtomicBool>,
+        calls: usize,
+        seen: Arc<Mutex<Vec<Vec<String>>>>,
+    }
+
+    impl GatedProvider {
+        fn new(script: Vec<Vec<Delta>>, gate_on: usize) -> Self {
+            Self {
+                script,
+                gate_on,
+                started: Arc::new(AtomicBool::new(false)),
+                release: Arc::new(AtomicBool::new(false)),
+                calls: 0,
+                seen: Arc::new(Mutex::new(Vec::new())),
+            }
+        }
+
+        fn started(&self) -> Arc<AtomicBool> {
+            Arc::clone(&self.started)
+        }
+
+        fn release_now(&self) {
+            self.release.store(true, Ordering::SeqCst);
+        }
+
+        /// The assembled context texts handed to each `chat` call.
+        fn seen_calls(&self) -> Vec<Vec<String>> {
+            self.seen.lock().expect("seen lock").clone()
+        }
+    }
+
+    impl Provider for GatedProvider {
+        fn chat(
+            &mut self,
+            messages: &[Message],
+            _tools: &[ToolSpec],
+            _config: &ProviderConfig,
+            _cancel: &CancelToken,
+            on_delta: &mut dyn FnMut(Delta) -> Result<(), String>,
+        ) -> Result<Option<TokenUsage>, String> {
+            if self.calls + 1 == self.gate_on {
+                self.started.store(true, Ordering::SeqCst);
+                while !self.release.load(Ordering::SeqCst) {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            }
+            self.calls += 1;
+            self.seen
+                .lock()
+                .expect("seen lock")
+                .push(messages.iter().map(Message::text_content).collect());
+            for delta in self.script.get(self.calls - 1).cloned().unwrap_or_default() {
+                on_delta(delta)?;
+            }
+            Ok(Some(usage(1, 1)))
+        }
+    }
+
     /// A deterministic tool the scripted provider can call.
     fn probe_tool() -> slimcode_app::Tool {
         slimcode_app::Tool::new(
@@ -1060,6 +1304,39 @@ mod tests {
         }
         fn events(&self) -> Vec<GuiWireEvent> {
             self.events.lock().expect("recorder lock").clone()
+        }
+    }
+
+    /// A recording queue-channel sink (the webview's `Channel<GuiQueueEvent>`
+    /// stand-in).
+    #[derive(Default)]
+    struct QueueRecorder {
+        events: Arc<Mutex<Vec<GuiQueueEvent>>>,
+    }
+
+    impl QueueRecorder {
+        fn new() -> Self {
+            Self::default()
+        }
+        fn sink(&self) -> impl Fn(GuiQueueEvent) + Send + Sync + 'static {
+            let events = Arc::clone(&self.events);
+            move |event| events.lock().expect("queue recorder lock").push(event)
+        }
+        fn pending(&self) -> Vec<PendingMessages> {
+            self.events
+                .lock()
+                .expect("queue recorder lock")
+                .iter()
+                .map(|event| match event {
+                    GuiQueueEvent::Queue {
+                        steering,
+                        follow_up,
+                    } => PendingMessages {
+                        steering: steering.clone(),
+                        follow_up: follow_up.clone(),
+                    },
+                })
+                .collect()
         }
     }
 
@@ -1560,8 +1837,9 @@ mod tests {
         assert_eq!(controller.state(), SessionState::Running);
 
         // `controller.cancel()` must call `abort()` (the shared cancel token)
-        // and return without waiting on the worker or the session lock.
-        controller.cancel();
+        // and return without waiting on the worker or the session lock. Nothing
+        // was queued, so nothing is handed back.
+        assert!(controller.cancel().is_empty());
         wait_until(|| controller.state() == SessionState::Idle);
 
         // The turn ended cancelled, and the UI stayed responsive throughout.
@@ -1581,6 +1859,227 @@ mod tests {
         let snapshot = controller.get_session().expect("session");
         let texts: Vec<String> = snapshot.messages.iter().map(|m| m.text_content()).collect();
         assert!(texts.iter().all(|t| !t.contains("partial")), "{texts:?}");
+    }
+
+    /// One scripted answer pair: the parked request's reply, then the reply the
+    /// queued entry provokes.
+    fn two_answer_script() -> Vec<Vec<Delta>> {
+        vec![
+            vec![text_delta("first answer"), done_stop()],
+            vec![text_delta("second answer"), done_stop()],
+        ]
+    }
+
+    /// Whether any message handed to the `index`-th `chat` call carries `text`.
+    fn call_saw(calls: &[Vec<String>], index: usize, text: &str) -> bool {
+        calls
+            .get(index)
+            .is_some_and(|messages| messages.iter().any(|m| m.contains(text)))
+    }
+
+    #[test]
+    fn steering_while_a_turn_runs_is_queued_and_reaches_the_next_request() {
+        let scratch = Scratch::new("steer-while-running");
+        let provider = GatedProvider::new(two_answer_script(), 1);
+        let started = provider.started();
+        let controller = scratch.controller(provider.clone());
+        let queue = QueueRecorder::new();
+        assert!(controller.subscribe_queue(queue.sink()).is_empty());
+        let recorder = Recorder::new();
+        controller
+            .prompt("first", recorder.sink())
+            .expect("prompt starts");
+        wait_until(|| started.load(Ordering::SeqCst));
+        assert_eq!(controller.state(), SessionState::Running);
+
+        // The composer's submit no longer hits the single-flight rejection: it
+        // reaches `steer`, and the entry is visible to the webview.
+        controller
+            .steer("also check the tests")
+            .expect("steering is accepted while a turn runs");
+        assert_eq!(
+            controller.pending(),
+            PendingMessages {
+                steering: vec!["also check the tests".to_string()],
+                follow_up: Vec::new(),
+            }
+        );
+        assert_eq!(queue.pending().last(), Some(&controller.pending()));
+
+        provider.release_now();
+        wait_until(|| controller.state() == SessionState::Idle);
+
+        // The model saw it only in the request after the boundary the text was
+        // queued at, and it is an ordinary user message in history.
+        let calls = provider.seen_calls();
+        assert_eq!(calls.len(), 2, "{calls:?}");
+        assert!(!call_saw(&calls, 0, "also check the tests"), "{calls:?}");
+        assert!(call_saw(&calls, 1, "also check the tests"), "{calls:?}");
+        let snapshot = controller.get_session().expect("session");
+        assert!(
+            snapshot
+                .messages
+                .iter()
+                .any(|m| m.role() == &Role::User && m.text_content() == "also check the tests"),
+            "{snapshot:?}"
+        );
+        // Delivery empties the mirror: the queue never shows delivered text.
+        assert!(controller.pending().is_empty(), "{:?}", queue.pending());
+        assert_eq!(queue.pending().last(), Some(&PendingMessages::default()));
+    }
+
+    #[test]
+    fn a_follow_up_queued_mid_turn_is_answered_in_the_same_run() {
+        let scratch = Scratch::new("follow-up-mid-turn");
+        let provider = GatedProvider::new(two_answer_script(), 1);
+        let started = provider.started();
+        let controller = scratch.controller(provider.clone());
+        let recorder = Recorder::new();
+        controller
+            .prompt("summarise", recorder.sink())
+            .expect("prompt starts");
+        wait_until(|| started.load(Ordering::SeqCst));
+
+        controller
+            .follow_up("and the changelog")
+            .expect("a follow-up is accepted while a turn runs");
+        assert_eq!(controller.pending().follow_up, vec!["and the changelog"]);
+
+        provider.release_now();
+        wait_until(|| controller.state() == SessionState::Idle);
+
+        // The same run continued instead of ending: the follow-up is answered
+        // after the first answer, with no second turn boundary.
+        let calls = provider.seen_calls();
+        assert_eq!(calls.len(), 2, "{calls:?}");
+        assert!(!call_saw(&calls, 0, "and the changelog"), "{calls:?}");
+        assert!(call_saw(&calls, 1, "and the changelog"), "{calls:?}");
+        let finished = recorder
+            .events()
+            .iter()
+            .filter(|e| matches!(e, GuiWireEvent::TurnFinished { .. }))
+            .count();
+        assert_eq!(finished, 1, "a follow-up extends the run, it adds no turn");
+        assert!(controller.pending().is_empty());
+    }
+
+    #[test]
+    fn withdrawing_returns_the_text_and_keeps_it_from_the_model() {
+        let scratch = Scratch::new("withdraw");
+        let provider = GatedProvider::new(two_answer_script(), 1);
+        let started = provider.started();
+        let controller = scratch.controller(provider.clone());
+        let queue = QueueRecorder::new();
+        controller.subscribe_queue(queue.sink());
+        controller
+            .prompt("first", Recorder::new().sink())
+            .expect("prompt starts");
+        wait_until(|| started.load(Ordering::SeqCst));
+
+        controller.steer("typo one").expect("steer");
+        controller.follow_up("typo two").expect("follow-up");
+        let withdrawn = controller.clear_pending();
+        assert_eq!(withdrawn.steering, vec!["typo one"]);
+        assert_eq!(withdrawn.follow_up, vec!["typo two"]);
+        assert!(controller.pending().is_empty());
+        assert_eq!(queue.pending().last(), Some(&PendingMessages::default()));
+
+        provider.release_now();
+        wait_until(|| controller.state() == SessionState::Idle);
+
+        // Nothing removed there is ever delivered.
+        assert_eq!(provider.seen_calls().len(), 1);
+        let snapshot = controller.get_session().expect("session");
+        assert!(
+            snapshot
+                .messages
+                .iter()
+                .all(|m| !m.text_content().contains("typo")),
+            "{snapshot:?}"
+        );
+    }
+
+    #[test]
+    fn a_full_queue_surfaces_the_capacity_error() {
+        let scratch = Scratch::new("queue-full");
+        let provider = GatedProvider::new(two_answer_script(), 1);
+        let started = provider.started();
+        let controller = scratch.controller(provider.clone());
+        controller
+            .prompt("first", Recorder::new().sink())
+            .expect("prompt starts");
+        wait_until(|| started.load(Ordering::SeqCst));
+
+        for index in 0..slimcode_app::USER_MESSAGE_QUEUE_CAPACITY {
+            controller
+                .steer(&format!("queued {index}"))
+                .expect("within capacity");
+        }
+        let err = controller.steer("one too many").unwrap_err();
+        // The error names the capacity, and nothing is dropped or recorded
+        // behind the rejected entry (the composer keeps its text).
+        assert!(err.contains("64"), "{err}");
+        assert_eq!(
+            controller.pending().steering.len(),
+            slimcode_app::USER_MESSAGE_QUEUE_CAPACITY
+        );
+
+        controller.clear_pending();
+        provider.release_now();
+        wait_until(|| controller.state() == SessionState::Idle);
+    }
+
+    #[test]
+    fn stop_hands_undelivered_text_back_to_the_composer() {
+        let scratch = Scratch::new("stop-withdraw");
+        let started = Arc::new(AtomicBool::new(false));
+        let provider = CancelAwareBlockingProvider {
+            started: Arc::clone(&started),
+        };
+        let controller = scratch.controller(provider);
+        controller
+            .prompt("run", Recorder::new().sink())
+            .expect("prompt starts");
+        wait_until(|| started.load(Ordering::SeqCst));
+        controller.steer("keep me").expect("steer");
+
+        // Stop withdraws instead of leaving the text to fire after the abort.
+        let withdrawn = controller.cancel();
+        assert_eq!(withdrawn.steering, vec!["keep me"]);
+        assert!(controller.pending().is_empty());
+        wait_until(|| controller.state() == SessionState::Idle);
+
+        let snapshot = controller.get_session().expect("session");
+        assert!(
+            snapshot
+                .messages
+                .iter()
+                .all(|m| !m.text_content().contains("keep me")),
+            "{snapshot:?}"
+        );
+    }
+
+    #[test]
+    fn dispose_clears_pending_entries() {
+        let scratch = Scratch::new("dispose-pending");
+        let started = Arc::new(AtomicBool::new(false));
+        let provider = CancelAwareBlockingProvider {
+            started: Arc::clone(&started),
+        };
+        let controller = scratch.controller(provider);
+        controller
+            .prompt("run", Recorder::new().sink())
+            .expect("prompt starts");
+        wait_until(|| started.load(Ordering::SeqCst));
+        controller.steer("never delivered").expect("steer");
+        assert_eq!(controller.pending().steering, vec!["never delivered"]);
+
+        // Disposal tears the session down, and its queues with it: the mirror
+        // must not outlive the handle that owned the text.
+        controller.dispose();
+        assert!(controller.pending().is_empty());
+        let err = controller.steer("after dispose").unwrap_err();
+        assert!(err.contains("disposed"), "{err}");
     }
 
     #[test]

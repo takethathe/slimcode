@@ -17,7 +17,11 @@ use slimcode_ffi::abi::session as abi;
 /// ticket 01 wrote the header once for every symbol, tickets 02–06 filled the
 /// implementations in, and `the_abi_is_exactly_the_spec_symbol_set` now pins
 /// the header and the source to this list in both directions.
-const ABI_SYMBOLS: [&str; 13] = [
+///
+/// Ticket 05 (steering / follow-up, ADR-0033) appends its three symbols without
+/// touching the thirteen above it: the ABI changes additively, so the version
+/// stays `1` and no existing signature, return code or ownership rule moves.
+const ABI_SYMBOLS: [&str; 16] = [
     "slimcode_abi_version",
     "slimcode_session_create",
     "slimcode_session_prompt",
@@ -29,6 +33,9 @@ const ABI_SYMBOLS: [&str; 13] = [
     "slimcode_session_title",
     "slimcode_session_usage_json",
     "slimcode_session_messages_json",
+    "slimcode_session_steer",
+    "slimcode_session_follow_up",
+    "slimcode_session_clear_pending",
     "slimcode_last_error",
     "slimcode_free_string",
 ];
@@ -213,6 +220,18 @@ fn last_error_is_thread_local() {
     );
 }
 
+/// An additive ABI change keeps the version: the header promises that new
+/// symbols and new optional JSON fields do NOT bump it, and ticket 05's three
+/// symbols are exactly that.
+#[test]
+fn the_abi_version_is_not_bumped_by_an_additive_change() {
+    // Ticket 05's three symbols are additive (new symbols, no changed
+    // signature, return code or ownership rule), so the header's "new symbols
+    // do NOT bump the version" rule holds: a host written against version 1
+    // keeps working.
+    assert_eq!(abi::ABI_VERSION, 1);
+}
+
 /// The header is complete: every spec symbol is declared. The reverse
 /// direction (every declared symbol is implemented) is asserted by
 /// `the_abi_is_exactly_the_spec_symbol_set` below.
@@ -237,7 +256,7 @@ fn the_header_declares_the_whole_spec_abi() {
 }
 
 /// Ticket 01 could only assert the forward direction (every implemented symbol
-/// is declared) because tickets 02–06 had not landed yet. With all five ABI
+/// is declared) because tickets 02–06 had not landed yet. With all six ABI
 /// files filled in, the three sets must coincide exactly: the spec list, the
 /// symbols the header declares, and the `slimcode_*` symbols the source
 /// defines. A symbol implemented but never documented, or documented but never

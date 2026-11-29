@@ -1,7 +1,7 @@
 # slimcode-ffi 验收 demo
 
 Node 侧的验收证据：一个单文件、零依赖的 `demo.mjs`，用内置 `node:ffi` 直接
-`dlopen` `libslimcode_ffi`，在本地伪 Bailian SSE 端点上跑完五段自断言，最后打印
+`dlopen` `libslimcode_ffi`，在本地伪 Bailian SSE 端点上跑完六段自断言，最后打印
 `PASS`（全部通过）或 `FAIL`（非零退出）。它是 `crates/ffi/include/slimcode.h`
 的可执行对照物：每一段断言的正是头文件写明的契约。
 
@@ -27,7 +27,7 @@ bash crates/ffi/demo/run.sh
 
 `run.sh` 可以从任意 cwd 运行（repo root 由脚本自身路径解析），并沿用
 `CARGO_TARGET_DIR`（设置了就找它下面的产物）。它先跑 ticket 01 的 ABI smoke
-（`node/smoke.mjs`，10 项检查），再跑完整 demo（`node/demo.mjs`，39 项检查），
+（`node/smoke.mjs`，10 项检查），再跑完整 demo（`node/demo.mjs`，61 项检查），
 每步失败都非零退出。
 
 也可以单独跑 demo（`run.sh` 就是这么调用的）：
@@ -83,7 +83,11 @@ PASS: slimcode-ffi smoke — 10 checks
   ok   the persist: false sessions wrote zero files
   ok   the log landed at <home>/sessions/<project-key>/<id>.jsonl
   …
-PASS: slimcode-ffi Node demo — 39 checks
+== steering / follow-up / clear_pending: queued user input over the ABI
+  ok   steer() was accepted from this thread while the worker was still in prompt
+  ok   the steer arrived as an ordinary user message between the two answers
+  …
+PASS: slimcode-ffi Node demo — 61 checks
 PASS: slimcode-ffi demo (2 script(s))
 ```
 
@@ -105,7 +109,15 @@ PASS: slimcode-ffi demo (2 script(s))
    都没有）；`persist: true` 落到 `<home>/sessions/<project-key>/<id>.jsonl`，第二个
    句柄仅凭同一 `session_id` 就能回放标题与消息，且续跑继续追加到同一份日志（header
    与 title 记录都只有一条）。
-5. **坏选项错误路径**：畸形 JSON 与未知字段都返回 `NULL` +
+5. **排队用户输入**（ticket 05）：主线程在 worker 的回合还在流式输出时调用
+   `slimcode_session_steer`，断言 `0` 被接受、文本作为普通用户消息插在两次回答之间、
+   在途的那次请求里**没有**它而下一次请求里有它；`slimcode_session_follow_up` 在 prompt
+   之前排队，断言只有 agent 首个回答之后才被回答（同一回合，一个 `stop`、一个
+   `turn_finished`）；`slimcode_session_clear_pending` 交回
+   `{"steering":[…],"follow_up":[…]}`、第二次调用为空，且撤回的文本既不进请求也不进历史；
+   再断言 64 条封顶（第 65 条 `-1` 且错误点名容量，`clear_pending` 把 64 条全部交回），以及
+   disposed 句柄对三条符号一律 `-1` / `NULL` + `last_error`。
+6. **坏选项错误路径**：畸形 JSON 与未知字段都返回 `NULL` +
    `slimcode_last_error()`（后者点名未知字段，防止 `api_key` 拼错被静默忽略）。
 
 demo 里的伪 provider 是按请求顺序服务的脚本化 SSE（`tool` / `slow` / `text` 三个

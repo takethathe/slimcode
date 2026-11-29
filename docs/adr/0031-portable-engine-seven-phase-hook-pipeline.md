@@ -1,5 +1,9 @@
 # A portable Engine: a seven-phase hook pipeline over the sync loop, with an async facade
 
+> **Revised by [ADR-0033](./0033-steering-and-follow-up-messages.md):** the phase bundle gains an
+> eighth `before_stop` phase, and `AgentSession` now assembles the code preset plus its own hooks as
+> a `Preset::Custom` rather than `Preset::Code`.
+
 slimcode's SDK (ADR-0021) is a *frontend embedding surface*: it deliberately welds the product
 decisions — context assembly, JSONL session persistence, turn-end compaction, the seven tools, the
 fixed `RunConfig::default()` — into `AgentSession::prompt`, and exposes only three run hooks
@@ -39,6 +43,10 @@ turn-end component, and event firing on the bus. None of them sits in a privileg
 host's hook and slimcode's default are the same kind of thing at the same seam.
 
 ### D2 — Lift slimbot's seven-phase pipeline into the shared loop kernel as the public seam
+
+> Revised by [ADR-0033](./0033-steering-and-follow-up-messages.md) D1: the pipeline gains an eighth
+> phase, `before_stop`, which runs where the model returned `FinishReason::Stop` and the loop would
+> otherwise end. Everything else below still holds.
 
 `core::AgentRunner` grows from three hooks to slimbot's already-proven phase pipeline —
 `pre_turn / pre_chat / after_chat / pre_tool / after_tool / post_iteration / after_turn` — threading

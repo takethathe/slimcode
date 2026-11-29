@@ -61,8 +61,8 @@
  * never shows up on another, and a fresh thread starts with no error.
  *
  * Every string RETURNED by the library (session_id, title, usage_json,
- * messages_json, next_event, compact_now) is allocated by the library and must
- * be released with slimcode_free_string() exactly once;
+ * messages_json, next_event, compact_now, clear_pending) is allocated by the
+ * library and must be released with slimcode_free_string() exactly once;
  * slimcode_free_string(NULL) is a no-op. Every returned string is UTF-8: an
  * interior NUL byte cannot exist in a C string, so it is escaped as the two
  * characters `\0` (backslash, zero) instead of truncating the payload.
@@ -74,14 +74,48 @@
  * last_error stays empty.
  *
  * ---------------------------------------------------------------------------
+ * Queued user input: steering and follow-up
+ * ---------------------------------------------------------------------------
+ *
+ * A turn is single-flight, but text often arrives while it runs. Two bounded
+ * queues accept it (64 entries each, drained in full at every boundary):
+ *
+ *  - slimcode_session_steer() queues a **steering message**: it enters history
+ *    as an ordinary user message before the model's next request, and is also
+ *    picked up at the would-stop boundary, so a steer typed during the final
+ *    answer is not stranded. The request in flight is never interrupted.
+ *  - slimcode_session_follow_up() queues a **follow-up message**: it is the
+ *    text the agent answers only after it finishes what it is doing, extending
+ *    the same run by one more iteration (no second turn, no second
+ *    turn_finished). Queued before the prompt, it is answered after that turn's
+ *    first answer.
+ *  - slimcode_session_clear_pending() withdraws everything still queued in
+ *    both of them and hands the text back, so a host can refill its composer.
+ *    Nothing withdrawn is ever delivered.
+ *
+ * Both queueing calls are safe from any thread while prompt is blocked in a
+ * provider or tool call: they never wait on the session lock. A full queue is
+ * an explicit error naming its capacity — text is never dropped silently. The
+ * one drop path is dispose, whose teardown clears both queues.
+ *
+ * A delivered steering or follow-up message is an ordinary user message: it
+ * arrives as the same {"kind":"message",…} event, and the same messages_json /
+ * JSONL session-log entry, as a typed prompt, carrying no tag or metadata. A
+ * replay therefore CANNOT tell a delivered steering or follow-up message from a
+ * typed prompt — the same limitation pi has; a host that needs the distinction
+ * has to record it itself.
+ *
+ * ---------------------------------------------------------------------------
  * Threading
  * ---------------------------------------------------------------------------
  *
  * A handle is process-global and may be used from any thread:
  *
  *  - create / session_id / title / usage_json / messages_json / prompt /
- *    compact_now / dispose: callable from any thread. prompt and compact_now
- *    are single-flight per handle (a second concurrent call returns -1).
+ *    compact_now / steer / follow_up / clear_pending / dispose: callable from
+ *    any thread. prompt and compact_now are single-flight per handle (a second
+ *    concurrent call returns -1). steer / follow_up / clear_pending never wait
+ *    on the session lock, so they work while a turn is running.
  *  - abort: safe from any thread at any time, including while a prompt is
  *    running; it does not wait for the session's lock.
  *  - next_event: blocks the calling thread by design — the C side never calls
@@ -144,6 +178,10 @@
  * reported no `prompt_tokens_details`, so read it defensively. A `message`
  * event's `usage` is `null` for the user prompt and for tool results, and the
  * request's usage for an assistant reply.
+ *
+ * A delivered steering or follow-up message (see "Queued user input" above) is
+ * one of those same `message` events, indistinguishable from a typed prompt:
+ * no tag, no metadata.
  *
  * Order for one text turn: the user `message` first (the prompt enters history
  * before the model is called), then `turn`, then the streamed `reasoning` /
@@ -300,8 +338,55 @@ char* slimcode_session_usage_json(void* session);
  * The session's message history as a JSON array of session-log-shaped objects
  * ({"kind":"llm",…} / {"kind":"compact_summary",…}); release the string with
  * slimcode_free_string. NULL plus last_error for a NULL / disposed handle.
+ *
+ * Delivered steering and follow-up messages are in it as ordinary user
+ * messages, with nothing marking where they came from (see "Queued user input"
+ * above).
  */
 char* slimcode_session_messages_json(void* session);
+
+/*
+ * Queue one steering message for the session (see "Queued user input").
+ *
+ * Returns:
+ *    0  queued. It reaches the model before its next request — or at the
+ *       would-stop boundary if the agent was already finishing — as an ordinary
+ *       user message. The request in flight is never interrupted.
+ *   -1  Error: NULL / unknown / disposed handle, NULL or non-UTF-8 text, or a
+ *       full queue (the message names the capacity; nothing is dropped
+ *       silently). See slimcode_last_error(); the session stays usable.
+ *
+ * Callable from any thread while a prompt runs: it never waits on the session
+ * lock, so a UI or RPC thread can steer without owning the turn call.
+ */
+int32_t slimcode_session_steer(void* session, const char* text);
+
+/*
+ * Queue one follow-up message: text the agent answers after it finishes what it
+ * is doing (see "Queued user input"). The same run takes exactly one more
+ * iteration — no new prompt and no second turn_finished.
+ *
+ * Returns 0 when queued and -1 with slimcode_last_error() set for the same
+ * reasons as slimcode_session_steer, including the full-queue error that names
+ * the capacity.
+ */
+int32_t slimcode_session_follow_up(void* session, const char* text);
+
+/*
+ * Withdraw every undelivered message and hand the text back as one JSON object
+ * (release it with slimcode_free_string):
+ *
+ *   {"steering":["…"],"follow_up":["…"]}
+ *
+ * Both arrays are always present, with each queue's entries in push order;
+ * follow_up also carries steering demoted at the end of an earlier turn (that
+ * is where it waits). Withdrawing delivers nothing: the history and the
+ * provider request in flight are untouched, so a host may withdraw while a turn
+ * runs and refill its composer with the returned text.
+ *
+ * NULL plus last_error for a NULL / unknown / disposed handle.
+ */
+char* slimcode_session_clear_pending(void* session);
 
 /*
  * The calling thread's most recent error message, or NULL when the call that

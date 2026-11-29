@@ -25,12 +25,16 @@
 //!   `Renderer` live (ADR-0004).
 //! - [`preset`]: the code-type preset's built-in default phase hooks
 //!   (ADR-0031 D5) — today the `pre_tool` skill-read interception.
+//! - [`follow_up`]: the follow-up-message policy — a bounded queue plus the
+//!   `before_stop` hook that answers it when the agent would otherwise stop
+//!   (ADR-0033 D3/D4).
 
 pub mod compaction;
 pub mod config;
 pub mod context;
 pub mod context_files;
 pub mod engine;
+pub mod follow_up;
 pub mod history;
 pub mod preset;
 pub mod render;
@@ -49,14 +53,16 @@ pub use slimcode_ai::BailianProvider;
 pub use slimcode_core::agent::ToolSpec;
 pub use slimcode_core::agent::{
     AbortReason, AfterChat, AfterChatHook, AfterTool, AfterToolHook, AfterTurn, AfterTurnHook,
-    CancelToken, Delta, Extensions, FinishReason, GateHook, HookAction, INJECT_QUEUE_CAPACITY,
-    InjectQueue, PhaseHooks, PostIteration, PreChat, PreTool, PreToolHook, PreTurn, Provider,
-    ProviderConfig, RunConfig, RunSpec, RunState, SpanRecorder, StopReason, TokenUsage, Tool,
-    ToolDecision, ToolHookAction, Tracer, drain_injections_pre_chat,
+    BeforeStop, CancelToken, Delta, Extensions, FinishReason, GateHook, HookAction, PhaseHooks,
+    PostIteration, PreChat, PreTool, PreToolHook, PreTurn, Provider, ProviderConfig, RunConfig,
+    RunSpec, RunState, SpanRecorder, StopReason, TokenUsage, Tool, ToolDecision, ToolHookAction,
+    Tracer, USER_MESSAGE_QUEUE_CAPACITY, UserMessageQueue, drain_user_messages_before_stop,
+    drain_user_messages_pre_chat,
 };
 pub use slimcode_core::session::{AgentMessage, Message, MessageStopReason, Role, Session};
 
 pub use engine::{Engine, Preset};
+pub use follow_up::{FollowUpQueue, follow_up_when_stopped};
 
 #[doc(hidden)]
 pub mod testutil;

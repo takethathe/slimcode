@@ -108,4 +108,24 @@ pub trait UiHandler: Sync {
     /// Cancel the running turn at the next runner boundary (the user pressed
     /// Esc). Called from the frame loop while `submit` is blocked.
     fn cancel(&self);
+
+    /// Queue `text` as a **steering message** for the running turn (the user
+    /// pressed Enter while a turn ran). Called from the frame loop while
+    /// `submit` is blocked, so it must not wait on the session lock
+    /// (ADR-0033 D3). `Err` reaches the user as an error line and the frame
+    /// loop hands the text back to the composer — a full queue must never
+    /// swallow it.
+    fn steer(&self, text: &str) -> Result<(), String>;
+
+    /// Queue `text` as a **follow-up message** for the running turn (Alt+Enter
+    /// while a turn ran): the same run answers it when the agent would
+    /// otherwise stop (ADR-0033 D4). Same error contract as [`Self::steer`].
+    fn follow_up(&self, text: &str) -> Result<(), String>;
+
+    /// Withdraw every undelivered queued message and hand its text back, in
+    /// queue order (steering first, then follow-up). Called from the frame
+    /// loop right after [`Self::cancel`] when the user aborts with Esc: the
+    /// frame loop drops the queued transcript lines and puts the text back in
+    /// the composer, so an abort loses nothing (ADR-0033 D1/D5).
+    fn withdraw_pending(&self) -> Vec<String>;
 }

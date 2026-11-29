@@ -8,7 +8,7 @@
 //! privileged internals: a host's custom hook and slimcode's default are the
 //! same kind of thing.
 //!
-//! This module holds the pieces that express naturally as **seven-phase
+//! This module holds the pieces that express naturally as **eight-phase
 //! [`PhaseHooks`]**. Today that is the skill-read interception, which rides the
 //! `pre_tool` phase (ADR-0031 D2: "the skill-read interception moves onto
 //! `pre_tool`'s `Skip`"). The remaining code behaviors stay wired at the SDK's

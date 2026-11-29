@@ -10,7 +10,7 @@ use tauri::ipc::Channel;
 use crate::cards::{CardEvent, CardSnapshot};
 use crate::controller::{AppController, CompletionItem, SessionInfo, SessionSnapshot};
 use crate::settings::GuiSettings;
-use crate::wire::GuiWireEvent;
+use crate::wire::{GuiQueueEvent, GuiWireEvent, PendingMessages};
 
 /// Open a fresh empty session.
 #[tauri::command]
@@ -65,11 +65,47 @@ pub fn prompt(
     })
 }
 
-/// Cancel the running turn (`abort()`; kills a running bash child).
+/// Cancel the running turn (`abort()`; kills a running bash child) and hand
+/// back the text that had been queued but never delivered, so the composer can
+/// refill instead of losing it.
 #[tauri::command]
-pub fn cancel(state: State<'_, AppController>) -> Result<(), String> {
-    state.cancel();
-    Ok(())
+pub fn cancel(state: State<'_, AppController>) -> PendingMessages {
+    state.cancel()
+}
+
+/// Queue a **steering message** for the running turn: the composer's submit
+/// path while a turn runs (`prompt` stays single-flight). A full queue is an
+/// error naming the capacity, never a silent drop.
+#[tauri::command]
+pub fn steer(state: State<'_, AppController>, text: String) -> Result<(), String> {
+    state.steer(&text)
+}
+
+/// Queue a **follow-up message**: answered once the agent would stop, in the
+/// same run.
+#[tauri::command]
+pub fn follow_up(state: State<'_, AppController>, text: String) -> Result<(), String> {
+    state.follow_up(&text)
+}
+
+/// Withdraw every queued entry that has not been delivered and return the
+/// texts (nothing withdrawn is ever delivered).
+#[tauri::command]
+pub fn clear_pending(state: State<'_, AppController>) -> PendingMessages {
+    state.clear_pending()
+}
+
+/// Subscribe to the queue channel: the return value is the current pending
+/// list, and every later change arrives on `channel` as one whole-list event.
+#[tauri::command]
+pub fn subscribe_queue(
+    state: State<'_, AppController>,
+    channel: Channel<GuiQueueEvent>,
+) -> PendingMessages {
+    state.subscribe_queue(move |event| {
+        // Best-effort: a closed window must not break the turn that is queuing.
+        let _ = channel.send(event);
+    })
 }
 
 /// Force an on-demand compaction, streaming `GuiWireEvent`s over `channel`.

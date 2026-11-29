@@ -17,7 +17,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import App from "./App";
 import type { CardEvent, CardSnapshot } from "./cards";
 import type {
+  GuiQueueEvent,
   GuiWireEvent,
+  PendingMessages,
   SessionSnapshot,
   TodoProjection,
   TodoProjectionRow,
@@ -38,6 +40,10 @@ const host = vi.hoisted(() => ({
   getSettings: vi.fn(),
   setSettings: vi.fn(),
   prompt: vi.fn(),
+  steer: vi.fn(),
+  followUp: vi.fn(),
+  clearPending: vi.fn(),
+  subscribeQueue: vi.fn(),
   compactNow: vi.fn(),
   subscribeCards: vi.fn(),
   regenerateCards: vi.fn(),
@@ -105,10 +111,20 @@ function snapshotWithRows(rows: TodoProjectionRow[]): SessionSnapshot {
 let emit: ((event: GuiWireEvent) => void) | null = null;
 // The Card channel's callback, captured from the mount-time subscription.
 let emitCard: ((event: CardEvent) => void) | null = null;
+// The queue channel's callback, likewise captured from its mount subscription.
+let emitQueue: ((event: GuiQueueEvent) => void) | null = null;
+
+function pendingMessages(
+  steering: string[] = [],
+  followUp: string[] = [],
+): PendingMessages {
+  return { steering, follow_up: followUp };
+}
 
 beforeEach(() => {
   emit = null;
   emitCard = null;
+  emitQueue = null;
   for (const fn of Object.values(host)) fn.mockReset();
   host.getSession.mockResolvedValue(snapshot(usage(0, 0)));
   host.listSessions.mockResolvedValue([]);
@@ -117,6 +133,14 @@ beforeEach(() => {
     (onEvent: (event: CardEvent) => void) => {
       emitCard = onEvent;
       return Promise.resolve([] as CardSnapshot[]);
+    },
+  );
+  host.cancel.mockResolvedValue(pendingMessages());
+  host.clearPending.mockResolvedValue(pendingMessages());
+  host.subscribeQueue.mockImplementation(
+    (onEvent: (event: GuiQueueEvent) => void) => {
+      emitQueue = onEvent;
+      return Promise.resolve(pendingMessages());
     },
   );
   host.compactNow.mockImplementation(
@@ -142,6 +166,7 @@ async function mountApp(): Promise<void> {
   render(<App />);
   await waitFor(() => expect(host.getSession).toHaveBeenCalledTimes(1));
   await waitFor(() => expect(emitCard).not.toBeNull());
+  await waitFor(() => expect(emitQueue).not.toBeNull());
   fireEvent.click(screen.getByRole("button", { name: "Compact" }));
   await waitFor(() => expect(emit).not.toBeNull());
 }
@@ -423,5 +448,132 @@ describe("Todo panel from the Session snapshot", () => {
     });
     expect(screen.getByText("2. newer snapshot")).toBeTruthy();
     expect(screen.queryByText("1. stale snapshot")).toBeNull();
+  });
+});
+
+// Ticket 05: the composer's entry points into the steering / follow-up queues
+// (ADR-0033 D3/D5). These drive the real <App> wiring — the composer's props,
+// the submit routing and the queue channel — not just the reducer.
+describe("Steering and follow-up from the composer", () => {
+  function composer(): HTMLTextAreaElement {
+    return screen.getByRole("textbox") as HTMLTextAreaElement;
+  }
+
+  // Start a turn through the composer: `prompt` resolves immediately but the
+  // turn stays running until the host sends `turn_finished` / `error`.
+  async function startTurn(text = "first question"): Promise<void> {
+    fireEvent.change(composer(), { target: { value: text } });
+    fireEvent.click(screen.getByRole("button", { name: "Send" }));
+    await waitFor(() => expect(host.prompt).toHaveBeenCalledTimes(1));
+    expect(screen.getByRole("button", { name: "Steer" })).toBeTruthy();
+  }
+
+  it("routes a submit while a turn runs to steering, not to a second prompt", async () => {
+    await mountApp();
+    await startTurn();
+    // Accepted text leaves the composer once the host took it.
+    expect(composer().value).toBe("");
+
+    fireEvent.change(composer(), { target: { value: "also check the tests" } });
+    fireEvent.click(screen.getByRole("button", { name: "Steer" }));
+
+    await waitFor(() =>
+      expect(host.steer).toHaveBeenCalledWith("also check the tests"),
+    );
+    expect(host.prompt).toHaveBeenCalledTimes(1);
+    expect(composer().value).toBe("");
+  });
+
+  it("queues a follow-up from the button and from Cmd+Enter", async () => {
+    await mountApp();
+    await startTurn();
+
+    fireEvent.change(composer(), { target: { value: "and the changelog" } });
+    fireEvent.click(screen.getByRole("button", { name: "Follow-up" }));
+    await waitFor(() =>
+      expect(host.followUp).toHaveBeenCalledWith("and the changelog"),
+    );
+
+    fireEvent.change(composer(), { target: { value: "then the tests" } });
+    fireEvent.keyDown(composer(), { key: "Enter", metaKey: true });
+    await waitFor(() =>
+      expect(host.followUp).toHaveBeenCalledWith("then the tests"),
+    );
+    // Plain Enter steers instead.
+    fireEvent.change(composer(), { target: { value: "and stop editing" } });
+    fireEvent.keyDown(composer(), { key: "Enter" });
+    await waitFor(() =>
+      expect(host.steer).toHaveBeenCalledWith("and stop editing"),
+    );
+  });
+
+  it("keeps the text in the composer and surfaces a full-queue error", async () => {
+    host.steer.mockRejectedValue(
+      new Error("user message queue is full (capacity 64)"),
+    );
+    await mountApp();
+    await startTurn();
+
+    fireEvent.change(composer(), { target: { value: "one too many" } });
+    fireEvent.click(screen.getByRole("button", { name: "Steer" }));
+
+    await waitFor(() =>
+      expect(screen.getByText(/capacity 64/)).toBeTruthy(),
+    );
+    // Nothing is silently dropped: the rejected text is still editable.
+    expect(composer().value).toBe("one too many");
+  });
+
+  it("shows the pending list the host publishes and withdraws it into the composer", async () => {
+    await mountApp();
+    act(() =>
+      emitQueue?.({
+        kind: "queue",
+        steering: ["fix the typo"],
+        follow_up: ["then the changelog"],
+      }),
+    );
+    expect(screen.getByText("Queued (2)")).toBeTruthy();
+    expect(screen.getByText("fix the typo")).toBeTruthy();
+    expect(screen.getByText("then the changelog")).toBeTruthy();
+
+    host.clearPending.mockResolvedValue(
+      pendingMessages(["fix the typo"], ["then the changelog"]),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Withdraw" }));
+
+    await waitFor(() =>
+      expect(composer().value).toBe("fix the typo\n\nthen the changelog"),
+    );
+    expect(screen.queryByText("Queued (2)")).toBeNull();
+  });
+
+  it("returns undelivered text to the composer when the turn is stopped", async () => {
+    await mountApp();
+    await startTurn();
+    act(() =>
+      emitQueue?.({ kind: "queue", steering: ["keep me"], follow_up: [] }),
+    );
+    fireEvent.change(composer(), { target: { value: "half a thought" } });
+    host.cancel.mockResolvedValue(pendingMessages(["keep me"]));
+
+    fireEvent.click(screen.getByRole("button", { name: "Stop" }));
+
+    await waitFor(() =>
+      expect(composer().value).toBe("keep me\n\nhalf a thought"),
+    );
+    expect(host.cancel).toHaveBeenCalledTimes(1);
+    expect(screen.queryByText("Queued (1)")).toBeNull();
+  });
+
+  it("empties the queue strip when a delivery arrives", async () => {
+    await mountApp();
+    act(() =>
+      emitQueue?.({ kind: "queue", steering: ["delivered soon"], follow_up: [] }),
+    );
+    expect(screen.getByText("Queued (1)")).toBeTruthy();
+    // The host prunes a delivered entry and publishes the emptied list.
+    act(() => emitQueue?.({ kind: "queue", steering: [], follow_up: [] }));
+    expect(screen.queryByText("Queued (1)")).toBeNull();
   });
 });

@@ -37,7 +37,7 @@ are asserted by a test (`crates/cli/tests/architecture.rs`, see ADR-0011):
 | `crates/app` | `slimcode-app` | frontend-agnostic application layer: `DisplayItem`/`map_event`/`Renderer`/`run_turn`, context assembly, session and input-history persistence, skills, the eight tools (→ ai, core, commands) |
 | `crates/tui` | `slimcode-tui` | terminal widget library: `App` reducer + frame loop + `RenderItem`/`UiHandler` seam (no slimcode dependencies) |
 | `crates/cli` | `slimcode` | the only binary = entry point: argv / mode selection (one-shot text vs interactive TUI) / config / service construction / command semantics / session persistence / the two display adapters |
-| `crates/sdk` | `slimcode-sdk` | embeddable SDK: `create_agent_session` → `AgentSession` (prompt / abort / dispose / subscribe / messages / session_id / title / usage) + `SdkEvent` (Display / Message / TurnFinished / Compacted); sessions reuse the existing JSONL log (→ app) |
+| `crates/sdk` | `slimcode-sdk` | embeddable SDK: `create_agent_session` → `AgentSession` (prompt / steer / follow_up / clear_pending / compact_now / abort / dispose / subscribe / messages / session_id / title / usage) + `SdkEvent` (Display / Message / TurnFinished / Compacted); sessions reuse the existing JSONL log (→ app) |
 | `crates/ffi` | `slimcode-ffi` | FFI module: plain C ABI (cdylib + rlib), per-handle event queues (instead of callbacks), flat JSON wire contract (ADR-0023) |
 
 Outside the workspace there is a frontend directory `gui/` with its own Cargo.toml / package.json.
