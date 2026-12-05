@@ -34,6 +34,7 @@ clippy 的 JSON 流中 0 个 `"level":"error"` / `"level":"warning"`。
 
 - 代码注释只用英文；`docs/` 文档中英皆可，术语前后一致。
 - `TODO.md` 只放未完成的人工待办，做完即删，历史交给 `git log`；agent 的待办与规格走 `.scratch/` issue tracker（见下）。
+- **共享 build dir**：`CARGO_BUILD_BUILD_DIR` 是全局的，worktree 里编出的测试二进制把 `CARGO_MANIFEST_DIR` 烤成 worktree 路径；清掉 worktree 后主仓库复用这些产物，架构测试与 tmux 用例报 `No such file or directory`。清完 worktree 先 `cargo clean -p <每个 workspace 成员>`（成员见根 `Cargo.toml`），再跑测试确认全绿。
 
 ---
 
