@@ -571,6 +571,29 @@ impl AgentSession {
     /// prompts are rejected. A concurrent `prompt` or [`Self::compact_now`]
     /// errors with `"a turn is already running"`.
     pub fn prompt(&self, text: &str) -> Result<StopReason, String> {
+        self.prompt_inner(text, None)
+    }
+
+    /// Run one turn with a system prompt that replaces the session's base for
+    /// this turn only.
+    ///
+    /// Only exact-mode sessions accept the override: the caller takes full
+    /// responsibility for the whole system message, so the SDK must not append
+    /// Environment, project context or Skills to it. The override is used to
+    /// build the provider request and is never written to stored session
+    /// messages; the next [`Self::prompt`] goes back to the session's base.
+    pub fn prompt_with_system(&self, text: &str, system: &str) -> Result<StopReason, String> {
+        if !self.system_prompt_exact {
+            return Err("a per-turn system override requires exact system mode".to_string());
+        }
+        self.prompt_inner(text, Some(system))
+    }
+
+    fn prompt_inner(
+        &self,
+        text: &str,
+        system_override: Option<&str>,
+    ) -> Result<StopReason, String> {
         if text.trim().is_empty() {
             return Err("prompt text must not be empty".to_string());
         }
@@ -595,7 +618,7 @@ impl AgentSession {
         let cancel = self.cancel.clone();
         drop(inner);
 
-        let outcome = self.run_turn(provider, tools, session, cancel, text);
+        let outcome = self.run_turn(provider, tools, session, cancel, text, system_override);
         // The turn is over on every outcome — `Completed`, `Cancelled` or a
         // provider error — so whatever steering never reached a provider request
         // is stale with respect to it (ADR-0033 D7). Push it, in order, into the
@@ -651,11 +674,12 @@ impl AgentSession {
         mut session: Session,
         cancel: CancelToken,
         text: &str,
+        system_override: Option<&str>,
     ) -> TurnOutcome {
         let title_was_none = session.title.is_none();
         let mut builder = ContextBuilder::new();
-        if let Some(system_prompt) = &self.system_prompt {
-            builder = builder.with_system(system_prompt.clone());
+        if let Some(system) = system_override.or(self.system_prompt.as_deref()) {
+            builder = builder.with_system(system.to_string());
         }
         // Exact mode sends the base prompt alone; the default path keeps the
         // CLI's Environment / project context / Skills assembly byte-for-byte.
