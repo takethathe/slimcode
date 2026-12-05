@@ -27,8 +27,7 @@ use crate::common;
 use std::ffi::c_void;
 use std::ptr;
 use std::sync::Arc;
-use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use serde_json::Value;
 
@@ -124,20 +123,6 @@ fn request_texts(request: &common::CapturedRequest) -> Vec<String> {
         .collect()
 }
 
-/// Wait until the mock endpoint has received `count` requests, so a test acts on
-/// a turn that is genuinely in flight (it is parked in the provider read behind
-/// a gated reply).
-fn await_requests(mock: &MockServer, count: usize, what: &str) {
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while mock.request_count() < count {
-        assert!(
-            Instant::now() < deadline,
-            "{what}: the endpoint never saw request {count}"
-        );
-        thread::sleep(Duration::from_millis(10));
-    }
-}
-
 /// Steering is accepted from another thread while the turn is parked in its
 /// provider call; it reaches the model at the would-stop boundary of that same
 /// run, lands in the event stream / `messages_json` / the JSONL log as an
@@ -165,7 +150,7 @@ fn a_steer_lands_mid_turn_and_enters_history_and_the_next_request() {
     let code = common::prompt_on_thread(handle, "start the turn");
     // The turn is parked in the first provider read: the steer cannot race the
     // stop boundary it is meant to land before.
-    await_requests(&mock, 1, "steer mid-turn");
+    common::await_requests(&mock, 1, "steer mid-turn");
     assert_eq!(
         common::steer(handle, STEER),
         0,

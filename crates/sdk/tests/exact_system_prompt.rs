@@ -86,7 +86,7 @@ fn default_session_keeps_environment_context_files_and_skills_byte_for_byte() {
 }
 
 #[test]
-fn exact_session_sends_only_the_host_system_prompt() {
+fn exact_session_sends_only_the_exact_system_prompt() {
     let (home, cwd) = fixture("exact-system");
     let host_prompt = "You are the owner's PA. Answer from memory only.";
     let messages = run_turn(&home, &cwd, |options| {

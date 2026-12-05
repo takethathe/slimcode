@@ -2,7 +2,10 @@
 //! session creation from options JSON, read-only accessors, structured errors,
 //! string ownership and handle lifetime. Turn-path behavior lives in the later
 //! tickets' test files (`turn_stream.rs`, `tool_turn_accessors.rs`,
-//! `lifecycle.rs`, `persistence.rs`, `compact_now.rs`).
+//! `lifecycle.rs`, `persistence.rs`, `compact_now.rs`) — the one exception is
+//! `omitting_the_prompt_options_still_creates_a_session`, which runs a turn
+//! because what "the fields are omitted" *means* is only observable on the
+//! wire.
 
 use crate::common;
 
@@ -105,6 +108,92 @@ fn an_unknown_option_field_is_rejected_by_name() {
         message.contains("api_ky"),
         "the error should name the offending field: {message}"
     );
+}
+
+/// A misspelled prompt field is still a hard error that names the offending
+/// key, so a host typo can never fall back to the default system message.
+#[test]
+fn an_unknown_prompt_option_field_is_rejected_by_name() {
+    let handle = common::create(r#"{"api_key":"sk-test","system_promt":"host text"}"#);
+    assert!(
+        handle.is_null(),
+        "a misspelled prompt field must fail creation"
+    );
+    let message = common::last_error().expect("last_error");
+    assert!(
+        message.contains("system_promt"),
+        "the error should name the offending field: {message}"
+    );
+}
+
+/// A wrong field type is rejected at create for both new fields: `NULL`, a set
+/// `last_error`, and the very same options object without that key creates a
+/// session — that pairing is what attributes the failure to the field.
+///
+/// serde does not name the offending key for a *type* error (only unknown
+/// fields are named, see the test above), so the key's name cannot be asserted
+/// here and `last_error`'s wording is left to the existing error mapping — the
+/// spec forbids new FFI error messages.
+#[test]
+fn a_wrong_prompt_option_type_is_rejected_at_create() {
+    let (home, cwd) = common::scratch("wrong-prompt-type");
+    for (key, value) in [
+        ("system_prompt", serde_json::json!(42)),
+        ("system_prompt_exact", serde_json::json!("yes")),
+    ] {
+        let control = common::options(&home, &cwd);
+        let bad = control.clone().set(key, value.clone());
+        let handle = common::create(&bad.to_json());
+        assert!(handle.is_null(), "{key}: {value} must not create a session");
+        assert!(
+            common::last_error().is_some(),
+            "{key}: {value} must set last_error"
+        );
+
+        let ok = common::create_ok(&control.to_json());
+        common::dispose(ok);
+    }
+}
+
+/// Omitting both new fields is the long-standing contract: creation succeeds,
+/// and a turn on that session sends the default system message with all three
+/// injected sections. What is asserted is what a host observes; the shape of
+/// the options object it builds is `system_prompt_contract.rs`'s business.
+#[test]
+fn omitting_the_prompt_options_still_creates_a_session() {
+    let (home, cwd) = common::skill_fixture("omit-prompt-options");
+    let mock = common::MockServer::start(vec![common::Reply::Sse(vec![
+        common::sse_text("answered.", Some("stop")),
+        common::SSE_DONE.to_string(),
+    ])]);
+    let options = common::options(&home, &cwd).base_url(&mock.base_url());
+    let handle = common::create_ok(&options.to_json());
+    let id = common::session_id(handle).expect("session id");
+    assert!(id.starts_with("slimcode-"), "unexpected session id {id:?}");
+
+    assert_eq!(
+        common::prompt(handle, common::USER_PROMPT),
+        0,
+        "prompt failed: {:?}",
+        common::last_error()
+    );
+    common::drain_until_turn_finished(handle);
+
+    let messages = common::wire_messages(&mock, 0);
+    assert_eq!(messages[0]["role"], "system");
+    let system = common::wire_text(&messages[0]["content"]);
+    for section in common::SECTIONS {
+        assert!(
+            system.contains(section),
+            "the default system message keeps {section}: {system}"
+        );
+    }
+    assert!(
+        !system.contains(common::EXACT_PROMPT),
+        "a host that omits the prompt gets the default base prompt: {system}"
+    );
+
+    common::dispose(handle);
 }
 
 #[test]

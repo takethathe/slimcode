@@ -136,15 +136,44 @@
  *     "model": "…",                // model override
  *     "api_key": "…",              // key override
  *     "cache": false,              // explicit-cache flag override
- *     "home": "/path/to/home"      // pin the slimcode home (sessions/skills/…)
+ *     "home": "/path/to/home",     // pin the slimcode home (sessions/skills/…)
+ *     "system_prompt": "…",        // host-owned base system message text
+ *     "system_prompt_exact": false // send that base alone (default false)
  *   }
  *
- * Omitted fields fall through to the SDK's four-layer resolution (explicit
- * options > environment > config.toml > defaults). `persist` defaults to true,
- * exactly like the CLI; `session_id` together with `persist: false` is an
- * error. Provider / tools / skills injection is deliberately not exposed —
- * Rust trait objects and tool values cannot cross a C ABI; `base_url` is the
- * one external dependency a host can replace.
+ * The eight fields above `system_prompt` fall through to the SDK's four-layer
+ * resolution (explicit options > environment > config.toml > defaults) when
+ * omitted. The two system prompt fields have no environment or config.toml
+ * layer: omitting them means the SDK default — no host base prompt, exact mode
+ * off (`system_prompt_exact: false`). `persist` defaults to true, exactly like
+ * the CLI; `session_id` together with `persist: false` is an error. Provider /
+ * tools / skills injection is deliberately not exposed — Rust trait objects and
+ * tool values cannot cross a C ABI; `base_url` is the one external dependency a
+ * host can replace.
+ *
+ * The two system prompt fields mirror the SDK's Exact system prompt capability,
+ * names and semantics included: `system_prompt` is the host-owned base system
+ * message text, `system_prompt_exact` is the boolean that selects exact mode.
+ * With exact mode on, the provider receives exactly that text — or the SDK's
+ * default base prompt when `system_prompt` is absent — as the system message:
+ * no `## Environment`, `## Project context` or `## Skills` section. With exact
+ * mode off (the default), a supplied `system_prompt` is the base and those
+ * sections are still appended.
+ *
+ * The bridge never trims, truncates or rewrites the value: empty, long and CJK
+ * strings cross exactly as the host wrote them. JSON transport escapes quotes
+ * and newlines on the way — that is the encoder, not a transformation of the
+ * value — so the model receives the host's text byte for byte. A wrong type or
+ * an unknown / misspelled key is a create-time error (the unknown-field rule
+ * above), never a silent fall-through to the default prompt.
+ *
+ * The system message is derived for every agent-turn request and is never
+ * stored in the session or its JSONL log, so a resumed session must be given
+ * the same options again to get the same system message. Turn-end compaction
+ * keeps its own fixed summarization system message: exact mode governs
+ * agent-turn requests only, not the compaction summary.
+ *
+ * Both fields are additive JSON surface: no new symbol, no ABI version change.
  *
  * ---------------------------------------------------------------------------
  * Events JSON (slimcode_session_next_event)

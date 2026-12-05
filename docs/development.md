@@ -836,10 +836,13 @@ thread-local 错误、线程语义与 ABI 版本（当前 1；只有不兼容的
 ```json
 { "cwd": "/path", "persist": true, "session_id": "slimcode-…",
   "base_url": "http://…", "model": "…", "api_key": "…",
-  "cache": false, "home": "/path/to/slimcode-home" }
+  "cache": false, "home": "/path/to/slimcode-home",
+  "system_prompt": "…", "system_prompt_exact": false }
 ```
 
-- 省略的字段回落 SDK 的四层配置解析（显式选项 > 环境变量 > `config.toml` > 默认值）；
+- 前八个字段省略时回落 SDK 的四层配置解析（显式选项 > 环境变量 > `config.toml` > 默认值）；
+  `system_prompt` / `system_prompt_exact` **没有**环境变量与 `config.toml` 层，省略即 SDK 默认
+  （不写 base prompt、exact 模式关）——宿主只能通过选项 JSON 给它们；
 - `persist` 缺省即 `true`，与 SDK/CLI 一致（ADR-0021 D3）：不写选项 = CLI 等价行为；
   `persist: false` + 临时 `home` = 零文件会话；`session_id` 与 `persist: false` 同时给 = 创建失败
   （没有 store 的续会是静默的谎言）；
@@ -847,7 +850,20 @@ thread-local 错误、线程语义与 ABI 版本（当前 1；只有不兼容的
   `base_url` / `model` / `api_key` / `cache` 是 provider overrides；
 - FFI **不暴露** provider / tools / skills 注入：Rust trait 对象与工具闭包跨不了 C ABI，宿主唯一
   可替换的外部依赖是 HTTP 端点（`base_url`）——测试与 demo 因此伪造端点而不是 provider，保证
-  被测产物 == 发布产物。
+  被测产物 == 发布产物；
+- 两个 prompt 字段镜像 SDK 的 **Exact system prompt** 能力，字段名与语义都照抄，不另起一套：
+  `system_prompt` 是宿主自有的 base system message 全文，`system_prompt_exact` 是选 exact 模式的
+  布尔。**exact 模式开** = provider 收到的 system message 就是这段文本（没给 `system_prompt`
+  时是 SDK 默认 base prompt），不追加 `## Environment` / `## Project context` / `## Skills`；
+  **exact 模式关（默认）** = 宿主文本当 base，那三段照常追加在后面。
+- bridge 不做归一化：空的、超长的、CJK 的字符串原样过线，不 trim、不截断、不改写（JSON 传输当然
+  要转义引号与换行，那是编码器的事，不是对值的加工）；类型不对或拼错键则是创建期错误，永不静默
+  回落到默认 prompt。
+- system message 每回合重新派生、**从不**写进 Session 或它的 JSONL 日志，所以续会
+  （`session_id`）必须把这两个选项再发一遍才能拿回同一段 system message；回合末压缩用自己固定的
+  摘要 system message，exact 模式只管 agent 回合的请求，不管压缩摘要；
+- 纯增量 JSON 面：不加符号、不动 `abi_version` 与头文件 guard，省略两个字段的老宿主 system
+  message 一个字节都不变。
 
 #### 事件 JSON（`slimcode_session_next_event`）
 

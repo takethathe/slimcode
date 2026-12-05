@@ -21,6 +21,9 @@ mod abi_contract;
 #[path = "compact_now.rs"]
 mod compact_now;
 
+#[path = "exact_system_prompt.rs"]
+mod exact_system_prompt;
+
 #[path = "lifecycle.rs"]
 mod lifecycle;
 
@@ -29,6 +32,9 @@ mod persistence;
 
 #[path = "steering.rs"]
 mod steering;
+
+#[path = "system_prompt_contract.rs"]
+mod system_prompt_contract;
 
 #[path = "tool_turn_accessors.rs"]
 mod tool_turn_accessors;

@@ -155,6 +155,16 @@ impl Options {
         self.set("cache", cache)
     }
 
+    /// Replace the base system prompt with host-owned text.
+    pub fn system_prompt(self, system_prompt: &str) -> Self {
+        self.set("system_prompt", system_prompt)
+    }
+
+    /// Suppress the injected Environment / project context / Skills sections.
+    pub fn system_prompt_exact(self, exact: bool) -> Self {
+        self.set("system_prompt_exact", exact)
+    }
+
     /// Render the object as the UTF-8 JSON string the ABI takes.
     pub fn to_json(&self) -> String {
         serde_json::to_string(&self.0).expect("options are JSON-serializable")
@@ -949,4 +959,91 @@ pub fn clear_pending(handle: *mut c_void) -> Option<serde_json::Value> {
         serde_json::from_str(&text)
             .unwrap_or_else(|e| panic!("clear_pending produced non-JSON ({e}): {text}")),
     )
+}
+
+// ---------------------------------------------------------------------------
+// Code-review follow-up: the shared Exact system prompt scaffolding.
+// ---------------------------------------------------------------------------
+//
+// Appended after the steering block — the same additive rule: nothing above
+// this line changes. `exact_system_prompt.rs` and `system_prompt_contract.rs`
+// each carried their own copy of the prompt constants, the wire projections
+// and the project/skill fixture, and the copies had already drifted (only one
+// handled a `null` content). One copy lives here now; the fixture is shared so
+// "the sections are gone" and "the sections are present" are read off the very
+// same home, cwd and skill.
+
+/// The host-supplied text of the session's **Exact system prompt**: two lines,
+/// so a newline has to survive the trip to the provider.
+pub const EXACT_PROMPT: &str = "You are a memory assistant.\nAnswer in one line.";
+
+/// The user prompt of the turns under test.
+pub const USER_PROMPT: &str = "what did I save yesterday?";
+
+/// The three sections normal Context assembly injects after the base prompt, in
+/// the order the builder appends them.
+pub const SECTIONS: [&str; 3] = ["## Environment", "## Project context", "## Skills"];
+
+/// A marker line inside the fixture project's `AGENTS.md`, so "the project
+/// context section is present" is an assertion about this fixture's text.
+pub const PROJECT_MARKER: &str = "PROJECT_RULES_MARKER";
+
+/// The fixture skill the `## Skills` section advertises.
+pub const SKILL_NAME: &str = "fixture-skill";
+
+/// [`scratch`] plus a project `AGENTS.md` ([`PROJECT_MARKER`]) and one
+/// user-scope skill ([`SKILL_NAME`]), so the injected sections are really there
+/// for the assertions that an Exact system prompt drops them.
+pub fn skill_fixture(tag: &str) -> (PathBuf, PathBuf) {
+    let (home, cwd) = scratch(tag);
+    fs::write(cwd.join("AGENTS.md"), format!("{PROJECT_MARKER}\n"))
+        .expect("write the project context file");
+    let skill_dir = home.join("skills").join(SKILL_NAME);
+    fs::create_dir_all(&skill_dir).expect("create the skill directory");
+    fs::write(
+        skill_dir.join("SKILL.md"),
+        format!("---\nname: {SKILL_NAME}\ndescription: A fixture skill.\n---\n\nbody\n"),
+    )
+    .expect("write the skill file");
+    (home, cwd)
+}
+
+/// The concatenated text of one wire message's `content`, whichever shape the
+/// cache flag chose (a plain string, the one-block array, or — for empty text —
+/// no `content` field at all).
+pub fn wire_text(content: &Value) -> String {
+    match content {
+        Value::String(text) => text.clone(),
+        Value::Array(blocks) => blocks
+            .iter()
+            .filter_map(|block| block["text"].as_str())
+            .collect(),
+        Value::Null => String::new(),
+        other => panic!("unexpected wire content shape: {other}"),
+    }
+}
+
+/// The message list of one captured provider request.
+pub fn wire_messages(mock: &MockServer, index: usize) -> Vec<Value> {
+    let request = mock.requests()[index].json();
+    request["messages"]
+        .as_array()
+        .unwrap_or_else(|| panic!("request {index} has no messages array: {request}"))
+        .clone()
+}
+
+/// Wait until the mock endpoint has received `count` requests, so a test acts on
+/// a turn that is genuinely in flight (parked in a provider read behind a
+/// [`Reply::SseGated`] reply) instead of racing a fixed pause. Promoted from the
+/// private copy in `steering.rs`, which the Exact system prompt steering case
+/// needs as well.
+pub fn await_requests(mock: &MockServer, count: usize, what: &str) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while mock.request_count() < count {
+        assert!(
+            Instant::now() < deadline,
+            "{what}: the endpoint never saw request {count}"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
 }

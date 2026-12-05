@@ -98,11 +98,23 @@ enum is the contract, not the SDK type.
 ### D4 — `persist` defaults to `true`; v1 boundaries stay narrow
 
 The options object is `cwd` / `persist` / `session_id` / `base_url` / `model` / `api_key` /
-`cache` / `home`, each optional and falling through the SDK's four-layer resolution otherwise.
-`persist` absent means `true`, exactly as in ADR-0021 D3 and the CLI: a host that writes no
-options gets CLI-equivalent behaviour, `persist: false` with a pinned `home` gives a zero-file
-session, and `session_id` together with `persist: false` is an error (a resume without a store
-would be a silent lie).
+`cache` / `home` / `system_prompt` / `system_prompt_exact`, each optional. The first eight fall
+through the SDK's four-layer resolution (explicit options > environment > `config.toml` > defaults)
+when omitted; the two system prompt fields have no environment or `config.toml` layer, so omitting
+them means the SDK default — no host base prompt, `system_prompt_exact: false`. `persist` absent
+means `true`, exactly as in ADR-0021 D3 and the CLI: a host that writes no options gets
+CLI-equivalent behaviour, `persist: false` with a pinned `home` gives a zero-file session, and
+`session_id` together with `persist: false` is an error (a resume without a store would be a silent
+lie).
+
+The two system prompt fields mirror the SDK's **Exact system prompt** capability, names and
+semantics included, and are translated at the single options → `AgentSessionOptions` point in the
+FFI options module. An absent field keeps the SDK default (`system_prompt_exact: false`), so an
+existing host keeps the byte-for-byte default system message. This is additive JSON surface only —
+no new symbol, no ABI version bump — which is why it is recorded here rather than in a separate
+ADR. The v1 boundary this decision draws is unchanged: still no provider / tools / skills
+injection (see below), no new symbol and no version bump; the two fields widen the options JSON
+and nothing else.
 
 The rest of the contract is the SDK's, restated in C terms: failures are `NULL` / `-1` plus a
 thread-local `slimcode_last_error()` (library-owned, never freed by the host: every fallible entry

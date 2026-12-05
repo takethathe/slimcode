@@ -15,3 +15,4 @@
 | [架构报告剩余候选路线图](./.scratch/architecture-followup/map.md) | wayfinder 决策图：复核 2026-11-10 架构报告后只出决策清单，保留 tool result 装配边界与 frozen options 装配归一两张 grilling ticket；C2 剩余结构关注、C5 Speculative 项判不做（附证据） |
 | [Tool outcome 规格](./.scratch/tool-outcome/spec.md) | 让工具自产结果与成败：`Tool::run` 统一收 `(history, call, args)` 并返回 `ToolOutcome`，`Tool::new` 适配旧签名（构造点零改动）、新增 `Tool::with_history`、`dispatch`/`build_result` 去名字特判、失败前缀统一 `Error:`（修订 ADR-0032 D3） |
 | [Frozen options 规格](./.scratch/frozen-options/spec.md) | 把启动期会话配置的冻结收进一个基座：CLI 内新增 `frozen_session_options`（cwd / home / base URL / model / API key / cache / skills），one-shot 与 TUI 只留各自差异（不落盘、续会 id、注入 provider/工具），删除旧的 one-shot 装配函数，冻结规则获得唯一断言点 |
+| [FFI Exact system prompt 规格](./.scratch/ffi-exact-system-prompt/spec.md) | 让 C 宿主拥有整段 system message：FFI 选项 JSON 新增 `system_prompt` / `system_prompt_exact`，在唯一翻译点转成 `AgentSessionOptions`、语义照抄 SDK 的 **Exact system prompt**；头文件与 ADR-0023 D4 就地更新，不加符号、不动 `abi_version` |

@@ -342,6 +342,10 @@ from message history (`session.messages`, which may be the `with_history` input)
 from input history.
 _Avoid_: context window (collides with the LLM notion), assembled messages
 
+**Exact system prompt**:
+A system message sent to the provider verbatim, without the Environment, project context and Skills sections that normal Context assembly adds. It is either the session's base supplied by the host or a one-turn override for a single Prompt.
+_Avoid_: host system prompt, raw system prompt, custom system prompt
+
 **Context file**:
 A discovered `AGENTS.md` injected into the system message's `## Project context`
 markdown section (pi-style, but with a markdown header instead of a

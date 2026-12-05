@@ -34,6 +34,12 @@ pub struct FfiOptions {
     /// Pinned slimcode home directory (session store root, skills, context
     /// files); absent means the process-level `SLIMCODE_HOME` / user home.
     pub home: Option<String>,
+    /// Host-owned base system prompt; without `system_prompt_exact` the usual
+    /// Environment, project context and Skills sections are still appended.
+    pub system_prompt: Option<String>,
+    /// Send only the base system prompt (the supplied one, or the SDK default
+    /// when absent) as the system message. Defaults to `false`.
+    pub system_prompt_exact: Option<bool>,
 }
 
 impl FfiOptions {
@@ -43,17 +49,36 @@ impl FfiOptions {
         serde_json::from_str(json).map_err(|error| format!("invalid options JSON: {error}"))
     }
 
-    /// Translate to SDK options: `persist` absent means `true`, exactly like
-    /// the SDK / CLI default.
+    /// Translate to SDK options at this single point, through the SDK builders:
+    /// `persist` absent means `true`, exactly like the SDK / CLI default, and
+    /// every other absent value stays absent so the SDK resolves it.
     pub fn into_agent_options(self) -> AgentSessionOptions {
         let mut options = AgentSessionOptions::new(self.cwd.map(PathBuf::from))
             .with_persist(self.persist.unwrap_or(true));
-        options.session_id = self.session_id;
-        options.base_url = self.base_url;
-        options.model = self.model;
-        options.api_key = self.api_key;
-        options.cache = self.cache;
-        options.home = self.home.map(PathBuf::from);
+        if let Some(session_id) = self.session_id {
+            options = options.with_session_id(session_id);
+        }
+        if let Some(base_url) = self.base_url {
+            options = options.with_base_url(base_url);
+        }
+        if let Some(model) = self.model {
+            options = options.with_model(model);
+        }
+        if let Some(api_key) = self.api_key {
+            options = options.with_api_key(api_key);
+        }
+        if let Some(cache) = self.cache {
+            options = options.with_cache(cache);
+        }
+        if let Some(home) = self.home {
+            options = options.with_home(PathBuf::from(home));
+        }
+        if let Some(system_prompt) = self.system_prompt {
+            options = options.with_system_prompt(system_prompt);
+        }
+        if let Some(system_prompt_exact) = self.system_prompt_exact {
+            options = options.with_system_exact(system_prompt_exact);
+        }
         options
     }
 }
