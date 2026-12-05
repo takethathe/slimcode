@@ -30,6 +30,9 @@ mod equivalence_baseline;
 #[path = "event_bus.rs"]
 mod event_bus;
 
+#[path = "exact_system_prompt.rs"]
+mod exact_system_prompt;
+
 #[path = "follow_up.rs"]
 mod follow_up;
 

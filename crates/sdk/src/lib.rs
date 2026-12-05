@@ -170,6 +170,14 @@ pub struct AgentSessionOptions {
     /// The skills advertised to the model; `None` discovers from the user
     /// and project scopes.
     pub skills: Option<Vec<Skill>>,
+    /// Replace the base system prompt with host-owned text. Without
+    /// [`Self::system_prompt_exact`], the usual Environment, project context
+    /// and Skills sections are still appended.
+    pub system_prompt: Option<String>,
+    /// Send only [`Self::system_prompt`] (or the default base prompt when it
+    /// is unset) as the system message: no Environment, project context or
+    /// Skills sections. Defaults to `false`.
+    pub system_prompt_exact: bool,
     /// The turn-end component run once after a completed turn (auto-compaction)
     /// and by `compact_now`. `None` uses the code preset's default
     /// compaction (`slimcode_app::preset::compaction_turn_end`); a host swaps in
@@ -194,6 +202,8 @@ impl AgentSessionOptions {
             provider: None,
             tools: None,
             skills: None,
+            system_prompt: None,
+            system_prompt_exact: false,
             turn_end: None,
         }
     }
@@ -261,6 +271,21 @@ impl AgentSessionOptions {
     /// scopes).
     pub fn with_skills(mut self, skills: Vec<Skill>) -> Self {
         self.skills = Some(skills);
+        self
+    }
+
+    /// Replace the base system prompt with host-owned text.
+    pub fn with_system_prompt(mut self, system_prompt: impl Into<String>) -> Self {
+        self.system_prompt = Some(system_prompt.into());
+        self
+    }
+
+    /// Suppress the SDK's Environment, project context and Skills sections so
+    /// the provider receives only the configured system prompt. Callers set
+    /// this together with [`Self::with_system_prompt`]; leaving that unset
+    /// sends the default base prompt alone.
+    pub fn with_system_exact(mut self, exact: bool) -> Self {
+        self.system_prompt_exact = exact;
         self
     }
 
@@ -345,6 +370,10 @@ pub struct AgentSession {
     environment: Environment,
     context_files: Vec<slimcode_app::context_files::ContextFile>,
     skills: Vec<Skill>,
+    /// Host-owned base system prompt, kept for the lifetime of the session.
+    system_prompt: Option<String>,
+    /// Whether to suppress Environment, project context and Skills sections.
+    system_prompt_exact: bool,
     store: Option<SessionStore>,
     cwd: PathBuf,
     /// The turn-end component (auto-compaction / `compact_now`), shared so it
@@ -505,6 +534,8 @@ pub fn create_agent_session(options: AgentSessionOptions) -> Result<AgentSession
         environment,
         context_files,
         skills,
+        system_prompt: options.system_prompt,
+        system_prompt_exact: options.system_prompt_exact,
         store,
         cwd,
         turn_end: options
@@ -622,10 +653,19 @@ impl AgentSession {
         text: &str,
     ) -> TurnOutcome {
         let title_was_none = session.title.is_none();
-        let context = match ContextBuilder::new()
-            .with_environment(self.environment.clone())
-            .with_context_files(&self.context_files)
-            .with_skills(&self.skills)
+        let mut builder = ContextBuilder::new();
+        if let Some(system_prompt) = &self.system_prompt {
+            builder = builder.with_system(system_prompt.clone());
+        }
+        // Exact mode sends the base prompt alone; the default path keeps the
+        // CLI's Environment / project context / Skills assembly byte-for-byte.
+        if !self.system_prompt_exact {
+            builder = builder
+                .with_environment(self.environment.clone())
+                .with_context_files(&self.context_files)
+                .with_skills(&self.skills);
+        }
+        let context = match builder
             .with_history(session.messages.clone())
             .with_user_prompt(text)
             .build()
