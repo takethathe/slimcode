@@ -24,10 +24,12 @@ use slimcode_ffi::abi::session as abi;
 /// Ticket 05 (steering / follow-up, ADR-0033) appends its three symbols without
 /// touching the thirteen above it: the ABI changes additively, so the version
 /// stays `1` and no existing signature, return code or ownership rule moves.
-const ABI_SYMBOLS: [&str; 16] = [
+const ABI_SYMBOLS: [&str; 18] = [
     "slimcode_abi_version",
     "slimcode_session_create",
     "slimcode_session_prompt",
+    "slimcode_session_prompt_with_system",
+    "slimcode_session_chat",
     "slimcode_session_next_event",
     "slimcode_session_compact_now",
     "slimcode_session_abort",

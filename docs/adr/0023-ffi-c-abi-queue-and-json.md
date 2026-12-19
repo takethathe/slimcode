@@ -11,8 +11,9 @@ implements it.
 The substrate ADR-0021 promised is stable: `AgentSession` is synchronous and single-flight, and
 events are delivered synchronously on the turn's calling thread (ADR-0021 D4). The FFI layer is
 therefore mechanical: translate one options object into `AgentSessionOptions`, subscribe once per
-handle, and expose the session's operations as 13 C symbols whose whole contract is the handwritten
-`crates/ffi/include/slimcode.h`. The acceptance evidence is a zero-dependency Node demo
+handle, and expose the session's operations as 18 C symbols whose whole contract is the handwritten
+`crates/ffi/include/slimcode.h` (the original 13 plus the steering trio and the two additive SDK
+mirror symbols from ADR-0037). The acceptance evidence is a zero-dependency Node demo
 (`crates/ffi/demo/`) that `dlopen`s the cdylib with the built-in `node:ffi` and drives a real tool
 turn against a local fake endpoint.
 
@@ -67,7 +68,8 @@ that door.
 
 ### D3 — JSON payloads, and the flat wire enum is owned by the FFI
 
-Everything that crosses the ABI is a UTF-8 JSON string except `prompt`'s `int32_t` stop code.
+Everything that crosses the ABI is a UTF-8 JSON string except the `int32_t` stop codes of
+`prompt`, `slimcode_session_prompt_with_system` and `slimcode_session_chat`.
 Options arrive as one JSON object (`deny_unknown_fields`, so a mistyped `api_key` fails loudly
 instead of silently falling through to `config.toml`); `session_id` / `title` / `usage_json` /
 `messages_json` / `next_event` / `compact_now` return JSON strings the host releases with
@@ -98,23 +100,30 @@ enum is the contract, not the SDK type.
 ### D4 — `persist` defaults to `true`; v1 boundaries stay narrow
 
 The options object is `cwd` / `persist` / `session_id` / `base_url` / `model` / `api_key` /
-`cache` / `home` / `system_prompt` / `system_prompt_exact`, each optional. The first eight fall
-through the SDK's four-layer resolution (explicit options > environment > `config.toml` > defaults)
-when omitted; the two system prompt fields have no environment or `config.toml` layer, so omitting
-them means the SDK default — no host base prompt, `system_prompt_exact: false`. `persist` absent
-means `true`, exactly as in ADR-0021 D3 and the CLI: a host that writes no options gets
-CLI-equivalent behaviour, `persist: false` with a pinned `home` gives a zero-file session, and
-`session_id` together with `persist: false` is an error (a resume without a store would be a silent
-lie).
+`cache` / `home` / `system_prompt` / `system_prompt_exact` / `thinking` / `temperature` /
+`run_config`, each optional. A nested `run_config` object carries `parallel_tools`,
+`max_iterations` and `timeout_ms` (integer milliseconds, converted to `Duration::from_millis`).
+The first eight fall through the SDK's four-layer resolution (explicit options > environment >
+`config.toml` > defaults) when omitted; the two system prompt fields have no environment or
+`config.toml` layer, so omitting them means the SDK default — no host base prompt,
+`system_prompt_exact: false`. `persist` absent means `true`, exactly as in ADR-0021 D3 and the CLI:
+a host that writes no options gets CLI-equivalent behaviour, `persist: false` with a pinned `home`
+gives a zero-file session, and `session_id` together with `persist: false` is an error (a resume
+without a store would be a silent lie).
 
 The two system prompt fields mirror the SDK's **Exact system prompt** capability, names and
 semantics included, and are translated at the single options → `AgentSessionOptions` point in the
 FFI options module. An absent field keeps the SDK default (`system_prompt_exact: false`), so an
-existing host keeps the byte-for-byte default system message. This is additive JSON surface only —
-no new symbol, no ABI version bump — which is why it is recorded here rather than in a separate
-ADR. The v1 boundary this decision draws is unchanged: still no provider / tools / skills
-injection (see below), no new symbol and no version bump; the two fields widen the options JSON
-and nothing else.
+existing host keeps the byte-for-byte default system message. Together with `thinking` /
+`temperature` / `run_config` they are creation-time JSON surface only: `deny_unknown_fields`
+applies at both levels, absent fields keep SDK defaults, and boundary values (`max_iterations: 0`,
+`timeout_ms: 0`) pass through unchanged. ADR-0037 widened the options JSON with these fields and
+added two **additive** symbols (`slimcode_session_prompt_with_system`, `slimcode_session_chat`)
+mirroring the SDK's per-turn exact override and part-based chat; no existing signature changed and
+ABI version stays 1. The v1 boundary is otherwise unchanged: no provider / tools / skills
+injection, no callback ABI, no combined parts-plus-system entry point, and no SDK-only hooks
+(`after_iteration` / `provider_policy` / `after_turn`) or async facade (`prompt_async` /
+`event_stream`) over C.
 
 The rest of the contract is the SDK's, restated in C terms: failures are `NULL` / `-1` plus a
 thread-local `slimcode_last_error()` (library-owned, never freed by the host: every fallible entry
@@ -146,13 +155,12 @@ v1 deliberately does **not** include:
 - **multiplexing across handles.** One pump thread per session (or `next_event(handle, 0)`
   polling); `next_event_any` is future work.
 
-`include/slimcode.h` is the written-once contract for all of this — the 13 symbols and their
+`include/slimcode.h` is the written-once contract for all of this — the 18 symbols and their
 return / ownership / threading semantics, the options and event JSON, the handle lifetime and the
 ABI version policy — so a binding author reads one file.
 `crates/ffi/tests/abi_contract.rs::the_abi_is_exactly_the_spec_symbol_set` pins it: the header, the
-ABI list recorded in the test's `ABI_SYMBOLS` (transcribed from the spec's symbol table) and the
-`slimcode_*` symbols defined in `src/**/*.rs` must be the same set (ticket 01 could assert only the
-forward direction while tickets 02–06 were still landing).
+ABI list recorded in the test's `ABI_SYMBOLS` (now all 18 symbols) and the `slimcode_*` symbols
+defined in `src/**/*.rs` must be the same set, so a binding cannot drift from the implementation.
 
 ## Considered Options
 

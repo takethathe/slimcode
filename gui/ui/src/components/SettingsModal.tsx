@@ -1,9 +1,10 @@
 import { useEffect, useState } from "react";
 import type { GuiSettings } from "../types";
 
-// The settings modal (spec user stories 16-17, ticket 05): edit model /
-// base URL / API key / cache. Saving writes `gui.toml` (never `config.toml`);
-// the API key renders as a password input.
+// The settings modal: edit the provider fields plus the full session settings
+// (system prompt / exact / thinking / temperature / run_config). Saving writes
+// `gui.toml` (never `config.toml`); the API key renders as a password input.
+// Absent values stay absent so the SDK keeps its defaults.
 
 export function SettingsModal({
   settings,
@@ -18,6 +19,13 @@ export function SettingsModal({
   const [baseUrl, setBaseUrl] = useState("");
   const [apiKey, setApiKey] = useState("");
   const [cache, setCache] = useState(true);
+  const [systemPrompt, setSystemPrompt] = useState("");
+  const [exact, setExact] = useState("default");
+  const [thinking, setThinking] = useState("default");
+  const [temperature, setTemperature] = useState("");
+  const [parallelTools, setParallelTools] = useState("default");
+  const [maxIterations, setMaxIterations] = useState("");
+  const [timeoutMs, setTimeoutMs] = useState("");
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -27,6 +35,13 @@ export function SettingsModal({
       setBaseUrl(settings.base_url ?? "");
       setApiKey(settings.api_key ?? "");
       setCache(settings.cache ?? true);
+      setSystemPrompt(settings.system_prompt ?? "");
+      setExact(choiceFor(settings.system_prompt_exact));
+      setThinking(choiceFor(settings.thinking));
+      setTemperature(inputForNumber(settings.temperature));
+      setParallelTools(choiceFor(settings.run_config?.parallel_tools));
+      setMaxIterations(inputForNumber(settings.run_config?.max_iterations));
+      setTimeoutMs(inputForNumber(settings.run_config?.timeout_ms));
     }
   }, [settings]);
 
@@ -36,11 +51,27 @@ export function SettingsModal({
     setSaving(true);
     setError(null);
     try {
+      const runParallelTools = boolFromChoice(parallelTools);
+      const runMaxIterations = numberFromInput(maxIterations);
+      const runTimeoutMs = numberFromInput(timeoutMs);
+      const runConfig =
+        runParallelTools === null && runMaxIterations === null && runTimeoutMs === null
+          ? null
+          : {
+              parallel_tools: runParallelTools,
+              max_iterations: runMaxIterations,
+              timeout_ms: runTimeoutMs,
+            };
       await onSave({
         model: model.trim() || null,
         base_url: baseUrl.trim() || null,
         api_key: apiKey.trim() || null,
         cache,
+        system_prompt: systemPrompt.trim() || null,
+        system_prompt_exact: boolFromChoice(exact),
+        thinking: boolFromChoice(thinking),
+        temperature: numberFromInput(temperature),
+        run_config: runConfig,
       });
       onClose();
     } catch (e) {
@@ -105,6 +136,57 @@ export function SettingsModal({
               Enable context caching
             </label>
           </Field>
+
+          <Field label="System prompt">
+            <textarea
+              value={systemPrompt}
+              onChange={(e) => setSystemPrompt(e.target.value)}
+              placeholder="Leave empty to use the SDK default"
+              rows={3}
+              className="input resize-y"
+            />
+          </Field>
+          <Field label="Exact system prompt">
+            <TriStateSelect value={exact} onChange={setExact} />
+          </Field>
+          <Field label="Thinking">
+            <TriStateSelect value={thinking} onChange={setThinking} />
+          </Field>
+          <Field label="Temperature">
+            <input
+              type="number"
+              step="any"
+              value={temperature}
+              onChange={(e) => setTemperature(e.target.value)}
+              placeholder="Default"
+              className="input"
+            />
+          </Field>
+          <Field label="Parallel tools">
+            <TriStateSelect value={parallelTools} onChange={setParallelTools} />
+          </Field>
+          <Field label="Max iterations">
+            <input
+              type="number"
+              min="0"
+              step="1"
+              value={maxIterations}
+              onChange={(e) => setMaxIterations(e.target.value)}
+              placeholder="Uncapped"
+              className="input"
+            />
+          </Field>
+          <Field label="Timeout (ms)">
+            <input
+              type="number"
+              min="0"
+              step="1"
+              value={timeoutMs}
+              onChange={(e) => setTimeoutMs(e.target.value)}
+              placeholder="No timeout"
+              className="input"
+            />
+          </Field>
         </div>
 
         <p className="mt-3 text-xs text-slate-400">
@@ -149,4 +231,38 @@ function Field({ label, children }: { label: string; children: React.ReactNode }
       {children}
     </label>
   );
+}
+
+/** Default / On / Off: "default" leaves the SDK option absent. */
+function TriStateSelect({
+  value,
+  onChange,
+}: {
+  value: string;
+  onChange: (value: string) => void;
+}) {
+  return (
+    <select value={value} onChange={(e) => onChange(e.target.value)} className="input">
+      <option value="default">Default</option>
+      <option value="true">On</option>
+      <option value="false">Off</option>
+    </select>
+  );
+}
+
+function choiceFor(value: boolean | null | undefined): string {
+  return value === true ? "true" : value === false ? "false" : "default";
+}
+
+function boolFromChoice(choice: string): boolean | null {
+  return choice === "true" ? true : choice === "false" ? false : null;
+}
+
+function inputForNumber(value: number | null | undefined): string {
+  return value === null || value === undefined ? "" : String(value);
+}
+
+function numberFromInput(value: string): number | null {
+  const trimmed = value.trim();
+  return trimmed === "" ? null : Number(trimmed);
 }

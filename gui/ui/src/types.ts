@@ -21,7 +21,22 @@ export type ToolCall = {
   arguments: string;
 };
 
-export type Part = { type: "text"; text: string };
+export type Part =
+  | { type: "text"; text: string }
+  /** A base64 data URL, stored verbatim (only `data:image/` is rendered). */
+  | { type: "image"; data_url: string };
+
+/** One image queued in the composer before a send (ADR-0037 D5). The blob is
+ *  encoded to a `data:` URL on the frontend; the host and provider own limits. */
+export type Attachment = {
+  id: string;
+  /** `data:` URL produced by `FileReader.readAsDataURL`. */
+  dataUrl: string;
+  name: string;
+};
+
+/** An attachment before the frontend assigns its local `id`. */
+export type NewAttachment = Omit<Attachment, "id">;
 
 export type AgentMessage =
   | {
@@ -116,11 +131,26 @@ export type SessionSnapshot = {
   todos: TodoProjection;
 };
 
+/** Loop guardrails in gui.toml's `[run_config]` table. Every field is optional:
+ *  `null` keeps the SDK's `RunConfig::default()` value. */
+export type GuiRunConfig = {
+  parallel_tools: boolean | null;
+  max_iterations: number | null;
+  timeout_ms: number | null;
+};
+
 export type GuiSettings = {
   model: string | null;
   base_url: string | null;
   cache: boolean | null;
   api_key: string | null;
+  /** Session-only settings (mirroring the FFI options JSON); `null` / absent
+   *  leaves the SDK default in place. */
+  system_prompt?: string | null;
+  system_prompt_exact?: boolean | null;
+  thinking?: boolean | null;
+  temperature?: number | null;
+  run_config?: GuiRunConfig | null;
 };
 
 /** The pending-input list (mirrors the Rust `PendingMessages`): text queued

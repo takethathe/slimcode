@@ -269,11 +269,11 @@ A single LLM-visible message (role, content parts, tool calls) as it goes on the
 _Avoid_: wire message, llm message
 
 **Part**:
-One content element of a Message, owned by `slimcode-ai`: a text part or an Image part, kept in call order so a message can mix them. The unit the SDK `chat` entry accepts and the wire mapper walks; distinct from a ToolCall, which is a separate field on the Message.
+One content element of a Message, owned by `slimcode-ai`: a text part or an Image part, kept in call order so a message can mix them. The unit the SDK `chat` entry accepts and the wire mapper walks; the `slimcode_session_chat` C symbol and the GUI `chat` command accept the same serde shape (`{"type":"text","text":"…"}` / `{"type":"image","data_url":"…"}`), so hosts share one decoder with message events and the JSONL log. Distinct from a ToolCall, which is a separate field on the Message.
 _Avoid_: content type, content block (the provider wire shape), segment
 
 **Image part**:
-A Part carrying a base64 data URL string so a user message can deliver a picture to the model. Only a user message emits it on the wire; an Image part on another role is dropped at the wire boundary. The domain model holds no validation and no cache marker — both are provider concerns.
+A Part carrying a base64 data URL string so a user message can deliver a picture to the model. Only a user message emits it on the wire; an Image part on another role is dropped at the wire boundary. The domain model holds no validation and no cache marker — both are provider concerns. The FFI forwards `data_url` verbatim; the GUI composer creates them from clipboard paste, file picker and drag-and-drop, and the transcript renders a user Image part as a thumbnail only for `data:image/` URLs (other schemes become a placeholder, never a remote fetch). Assistant Markdown remote images are a separate, still non-loading path.
 _Avoid_: image content, attachment, image block (the provider wire shape)
 
 **AgentMessage**:
@@ -554,7 +554,7 @@ The user-level config file at `~/.slimcode/config.toml` (or `$SLIMCODE_HOME/conf
 _Avoid_: config directory, rc file
 
 **gui.toml**:
-The GUI-only settings file under slimcode_home (next to `config.toml`): `model` / `base_url` / `cache`, and optionally a plaintext `api_key` written with 0600 permissions. Read at GUI startup and passed to every AgentSession as SDK overrides (the highest-precedence layer, ADR-0021); deliberately never `config.toml`, so GUI settings cannot change CLI/TUI behavior.
+The GUI-only settings file under slimcode_home (next to `config.toml`): `model` / `base_url` / `cache`, optionally a plaintext `api_key` written with 0600 permissions, plus the full session configuration — `system_prompt`, `system_prompt_exact`, tri-state `thinking` (absent / `true` / `false`), `temperature` and a nested `[run_config]` table with `parallel_tools` / `max_iterations` / `timeout_ms` (milliseconds). Every field is optional: absent stays absent and the SDK default applies. The provider-overrides subset is read at startup and passed to every AgentSession as SDK overrides (the highest-precedence layer, ADR-0021); the session fields apply through the rebuild-and-resume path, leave Card generation untouched, and offer no per-turn system override. Deliberately never `config.toml`, so GUI settings cannot change CLI/TUI behavior.
 _Avoid_: settings file, gui config, options file
 
 **API key / credential**:
@@ -568,9 +568,13 @@ Rust process (pi's `pi-coding-agent` SDK is the model). It wraps the app layer (
 `create_agent_session` factory and an `AgentSession` object, without the terminal binary. It does
 not interpret `/` commands (a frontend concern) and stays synchronous (no async runtime).
 `AgentSessionOptions` pins the home (`with_home`) and resumes an existing conversation by id
-(`with_session_id`); `AgentSession::compact_now` forces a compaction outside a turn. The CLI runs
-as a thin shell over it (ADR-0022). The `FFI 模块` (cdylib + C ABI) is the SDK's non-Rust
-consumer face (ADR-0023).
+(`with_session_id`); `AgentSession::compact_now` forces a compaction outside a turn. It also owns the
+creation-time `thinking` / `temperature` / `run_config` settings and the callback hooks
+(`after_iteration` / `provider_policy` / `after_turn`); the async facade (`prompt_async` /
+`event_stream`) is SDK-only too. The CLI runs as a thin shell over it (ADR-0022). The `FFI 模块`
+(cdylib + C ABI) is the SDK's non-Rust consumer face (ADR-0023); ADR-0037 mirrors the SDK input
+surface (options plus `prompt_with_system` / `chat`) into it and the `Tauri 宿主`, while hooks and
+the async facade stay behind the Rust boundary.
 _Avoid_: library, embedding API
 
 **AgentSession**:
@@ -636,11 +640,17 @@ is the written-once contract (signatures, return codes,
 `timeout_ms` semantics, handle lifetime, ownership, threading, ABI version), and the crate
 depends on `slimcode-sdk` only. A host drives slimcode from Node ≥ 26 (built-in `node:ffi`) or
 Python (ctypes/cffi) — no subprocess, no terminal parsing. The FFI slice landed the whole ABI
-(all 16 symbols: `abi_version` / `create` / `prompt` / `next_event` / `compact_now` / `abort` /
-`steer` / `follow_up` / `clear_pending` / `dispose` / `session_id` / `title` / `usage_json` /
-`messages_json` / `last_error` / `free_string`), and its acceptance evidence is the
-zero-dependency Node demo under `crates/ffi/demo/` (ADR-0023). One handle = one session;
-`dispose` invalidates the pointer and drops the pending queues.
+(all 18 symbols: `abi_version` / `create` / `prompt` / `prompt_with_system` / `chat` / `next_event`
+/ `compact_now` / `abort` / `steer` / `follow_up` / `clear_pending` / `dispose` / `session_id` /
+`title` / `usage_json` / `messages_json` / `last_error` / `free_string`), and its acceptance
+evidence is the zero-dependency Node demo under `crates/ffi/demo/` (ADR-0023). The two ADR-0037
+symbols are additive mirrors: `prompt_with_system` sends a one-turn exact system message (exact
+sessions only), `chat` sends a JSON array of **Part** values including **Image part**; there is no
+combined parts-plus-system call. Options JSON accepts creation-time `thinking` / `temperature` /
+nested `run_config`, but callback hooks (`after_iteration` / `provider_policy` / `after_turn`) and
+the async facade (`prompt_async` / `event_stream`) remain SDK-only, and no C callback ABI is
+introduced — the host pumps the event queue itself. One handle = one session; `dispose` invalidates the pointer and drops
+the pending queues.
 _Avoid_: bindings, addon, extension module
 
 **FFI 事件队列 (FFI event queue)**:
@@ -660,11 +670,11 @@ the host language, so any language and thread model can pump it.
 _Avoid_: callback, channel, subscription
 
 **Tauri 宿主 (Tauri host)**:
-The Rust process behind the GUI 前端: a Tauri v2 app whose backend embeds slimcode-sdk plus the app layer's SessionStore (shared with the CLI/TUI, ADR-0011 D2), owns the session registry (one current AgentSession, single active session), runs each `prompt` on a worker thread, bridges SdkEvents to the webview as GUI wire 事件, and persists GUI settings to gui.toml (read as SDK overrides). Never writes `config.toml`.
+The Rust process behind the GUI 前端: a Tauri v2 app whose backend embeds slimcode-sdk plus the app layer's SessionStore (shared with the CLI/TUI, ADR-0011 D2), owns the session registry (one current AgentSession, single active session), runs each turn on a worker thread, bridges SdkEvents to the webview as GUI wire 事件, and persists GUI settings to gui.toml (read as SDK overrides). Its `chat(parts, channel)` command mirrors the SDK chat entry for text/Image parts; the older `prompt` command delegates to it. Full session settings (system prompt / exact, thinking, temperature, `[run_config]`) apply through the rebuild-and-resume path, never feed Card generation, and there is no per-turn system override or installed callback hook. Never writes `config.toml`.
 _Avoid_: backend, core process, GUI core
 
 **GUI wire 事件 (GUI wire event)**:
-The flat JSON event enum the GUI frontend consumes, produced by the Tauri 宿主 from each SdkEvent with an exhaustive match (mirroring the FFI 模块's wire enum, ADR-0023 D3 — `SdkEvent` / `DisplayItem` cannot derive `Serialize`), and delivered per `prompt` over a Tauri `Channel`. The frontend never sees an `SdkEvent`.
+The flat JSON event enum the GUI frontend consumes, produced by the Tauri 宿主 from each SdkEvent with an exhaustive match (mirroring the FFI 模块's wire enum, ADR-0023 D3 — `SdkEvent` / `DisplayItem` cannot derive `Serialize`), and delivered per turn over a Tauri `Channel` (both the `prompt` and `chat` commands). ADR-0037 adds no wire variant: **AgentMessage** in `message` events and snapshots already carries **Part** values, so image parts and thumbnails reuse the existing event. The frontend never sees an `SdkEvent`.
 _Avoid_: GUI event, wire payload, channel event
 
 **Heading marker**:

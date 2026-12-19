@@ -48,7 +48,7 @@ cargo workspace，八个 crate，唯一二进制 `slimcode`：
 | `crates/tui` | `slimcode-tui` | 终端图形库：`RenderItem` / `Effect` / `App`(new/apply/draw/handle_key) / `run(terminal, app, handler)` / `UiHandler` / 组件（theme/markdown/toolcall/footer/text/git） | **无 slimcode 依赖** |
 | `crates/cli` | `slimcode` | 唯一二进制 = 总入口，SDK 之上的薄壳（ADR-0022）：argv / 模式选择（one-shot 文本 vs 交互 TUI）/ 终端生命周期 / 配置解析（启动时冻结）/ `/` 命令语义 / 输入历史 / 会话 picker 列表 / 显示适配（`TextRenderer` / `TuiAdapter`）/ 会话对象管理（创建、切换、dispose `AgentSession`）/ 补全与文案 | → 全部（含 sdk） |
 | `crates/sdk` | `slimcode-sdk` | 可嵌入 SDK：`create_agent_session(AgentSessionOptions)` → `AgentSession`（`prompt` 同步单飞回合 / `compact_now` 回合外强制压缩 / `subscribe`→Unsubscribe / `abort` 跨线程取消且不等会话锁 / `steer` 跨线程为在途回合并入一条用户消息（下一次 provider 请求或 would-stop 边界送达，进 history / JSONL / `SdkEvent::Message`；队列有界 64，满则显式 `Err`；回合结束时仍未被任何请求取走的 steer 降级进 follow-up 队列） / `follow_up` 跨线程排队一条 follow-up：只在 would-stop 边界被 app 的 `follow_up_when_stopped` 消费，同一回合多跑一次迭代（不进当前请求、不新开回合；同样有界 64、满则 `Err`） / `clear_pending() -> PendingMessages`（一次抽空两个队列并按 push 顺序交还 `steering` / `follow_up`；回合结束时降级的 steer 报在 `follow_up` 下；抽走的文本永不再送达；空对返回空 vec） / `dispose` 先清空两个队列再拒绝后续 `steer` / `follow_up` / `prompt`（一律 `session is disposed`）、取消在途回合并清空监听器 / `messages` / `session_id` / `title` / `usage`）+ `SdkEvent`（Display / Message / TurnFinished / Compacted，回合结束事件在会话状态回填后送达，监听器读到的是本回合结果）；选项可 pin home（`with_home`）、按 id 续会（`with_session_id`），默认八工具绑定会话自己的 `CancelToken`（可取消）；持久化单回合 prompt 复用共享 `run_turn_with_hooks`，会话落为现有 JSONL 日志；CLI 两端都消费它（ADR-0021 / ADR-0022） | → app |
-| `crates/ffi` | `slimcode-ffi` | FFI 模块（ADR-0023）：把 SDK 暴露为纯 C ABI 的 `cdylib` + `rlib`（不透明句柄；选项走一个 JSON 对象、事件走扁平 JSON 串；失败 = `NULL`/`-1` + thread-local `last_error`，panic 一律转错误码；返回串由 `free_string` 释放；契约载体是手写头文件 `include/slimcode.h`）。全套 16 个符号已落地（会话 / 事件 / 状态 / 生命周期 / 压缩 / 排队用户输入 steer + follow_up + clear_pending），验收证据是 `crates/ffi/demo/` 的零依赖 Node demo；详见下文「crates/ffi 纯 C ABI」 | → sdk |
+| `crates/ffi` | `slimcode-ffi` | FFI 模块（ADR-0023）：把 SDK 暴露为纯 C ABI 的 `cdylib` + `rlib`（不透明句柄；选项走一个 JSON 对象、事件走扁平 JSON 串；失败 = `NULL`/`-1` + thread-local `last_error`，panic 一律转错误码；返回串由 `free_string` 释放；契约载体是手写头文件 `include/slimcode.h`）。全套 18 个符号已落地（会话 / 事件 / 状态 / 生命周期 / 压缩 / 排队用户输入 steer + follow_up + clear_pending / ADR-0037 新增 prompt_with_system + chat），验收证据是 `crates/ffi/demo/` 的零依赖 Node demo；详见下文「crates/ffi 纯 C ABI」 | → sdk |
 
 重命名（ticket 01）：`crates/agent` → `crates/core`、`crates/common` → `crates/app`。关键依赖反转（ticket 02）：`Provider` trait 与 LLM `Message` 由 `ai` 拥有，`ai` 不再反向依赖运行时。
 
@@ -315,7 +315,7 @@ provider config seam 见 ADR-0016，扩展 seam 见下文「可移植 Engine 与
 两者共用同一条回合管线（staged user message、hooks、事件流、Session log、single-flight guard），行为不漂移。
 空 part 列表在取 turn 锁前拒绝；只含空文本的列表同样拒绝，但含至少一个 image part 的列表即使文本为空也合法。
 `Part` 与 `Message` / `Role` / `AgentMessage` 一同从 SDK 重导出，宿主只依赖 `slimcode-sdk` 即可构造 part 列表。
-异步门面 `chat_async` 提供同一 part 入口，同步与异步面一致；`prompt_async(text)` 只是「造一个 text part 再调 `chat_async`」的薄封装。FFI / GUI 不受影响，仍按文本消费，图片被自然忽略。
+异步门面 `chat_async` 提供同一 part 入口，同步与异步面一致；`prompt_async(text)` 只是「造一个 text part 再调 `chat_async`」的薄封装。`prompt_async` / `event_stream` 仍只属 SDK；ADR-0037 之后 FFI 的 `slimcode_session_chat` 与 GUI 的 `chat` 命令都已接收 part 列表（含图片），不再把图片当文本忽略。
 
 ### crates/sdk 会话选项与逐迭代策略（ADR-0034）
 
@@ -364,7 +364,7 @@ system prompt 一样重新提供；未设置时循环逐字节保持旧行为。
 
 内核重导出的 `AfterTurn` / `AfterTurnHook` 保持原样供 Engine 宿主使用；SDK 的 callback 另立满足
 `Send + Sync + 'static` 的类型（否则 `prompt_async` 无法把 `Arc<Self>` 移进线程），由 adapter 包装成
-重导出的 `AfterTurn<'static>`。FFI / CLI / GUI 面不变。
+重导出的 `AfterTurn<'static>`。该 SDK 切片本身不改 FFI / CLI / GUI；后续 ADR-0037 只把 `run_config` 镜像给 FFI / GUI，`after_turn` 这类回调钩子仍为 SDK 专属。
 
 ### crates/commands 命令注册表（`slimcode-commands`）
 
@@ -866,23 +866,26 @@ core crate 的 `core` 模块 `pub use session::{Message, Role, ToolCall}`，CLI 
 
 契约载体是手写头文件 `crates/ffi/include/slimcode.h`：符号与签名、返回码、字符串所有权、
 thread-local 错误、线程语义与 ABI 版本（当前 1；只有不兼容的签名 / 返回码 / 所有权变化才升版本，
-新增符号与可选 JSON 字段是加法）——ticket 05 的 `steer` / `follow_up` / `clear_pending` 就是这
-么加进来的：三个新符号，原有 13 个一字未改，版本仍是 1。`tests/abi_contract.rs::the_abi_is_exactly_the_spec_symbol_set`
-断言头文件声明的符号、测试里 `ABI_SYMBOLS` 记录的 ABI 清单（转抄自 spec 的符号表）与
+新增符号与可选 JSON 字段是加法）——ticket 05 的 `steer` / `follow_up` / `clear_pending` 以及
+ADR-0037 的 `prompt_with_system` / `chat` 都是这么加进来的：五个新符号叠加在原有 13 个之上，
+老符号一字未改，版本仍是 1。`tests/abi_contract.rs::the_abi_is_exactly_the_spec_symbol_set`
+断言头文件声明的符号、测试里 `ABI_SYMBOLS` 记录的 ABI 清单（现为 18 个）与
 `src/**/*.rs` 里定义的 `slimcode_*` 符号三者相等，头文件不会与实现漂移。
 
 模块（`src/`）：`error.rs` thread-local `last_error`；`handle.rs` 进程级句柄注册表
 （`Arc<SessionHandle>`，指针作 key）与 per-handle 事件队列（`Mutex<VecDeque>` + `Condvar`）；
 `options.rs` 选项 JSON → `AgentSessionOptions`；`wire.rs` `SdkEvent` → 扁平 wire JSON 的穷尽映射；
-`abi/{session,events,lifecycle,state,compact,steering}.rs` 六个文件按符号分组。
+`abi/{session,events,lifecycle,state,compact,steering,system_prompt,chat}.rs` 八个文件按符号分组。
 
-#### 符号表（ABI version 1，共 16 个）
+#### 符号表（ABI version 1，共 18 个）
 
 | 符号 | 返回 | 语义与所有权 |
 | --- | --- | --- |
 | `slimcode_abi_version()` | `uint32_t` | 本库实现的 ABI 版本（当前 1）；无前置条件、永不失败 |
 | `slimcode_session_create(options_json)` | `void*` | 成功 = 不透明句柄（归调用者，直到 `dispose`）；失败 = `NULL` + `last_error` |
 | `slimcode_session_prompt(session, text)` | `int32_t` | 同步跑完一整轮：`0` Completed / `1` Cancelled（非错误）/ `-1` + `last_error`；按句柄单飞 |
+| `slimcode_session_prompt_with_system(session, text, system)` | `int32_t` | ADR-0037 新增：仅 exact 模式会话接受，`system` 为本回合一次性精确 system message（空串合法、`NULL` 报错）；返回码 / 错误规则同 `prompt`，不写进历史与日志，下回合回到 base |
+| `slimcode_session_chat(session, parts_json)` | `int32_t` | ADR-0037 新增：`parts_json` 是 SDK `Part` serde 形状的 JSON 数组（`{"type":"text","text":"…"}` / `{"type":"image","data_url":"…"}`），空数组 / 全空文本由 SDK 拒绝；返回码 / 错误规则同 `prompt`，无 combined parts-plus-system 入口 |
 | `slimcode_session_next_event(session, timeout_ms)` | `char*` | 成功 = 一条事件 JSON（`free_string` 释放）；`timeout_ms < 0` 无限等待、`0` 轮询、`> 0` 至多等该毫秒数；超时 / 空轮询 / `dispose` 唤醒 = `NULL` 且 `last_error` 为空，句柄无效 = `NULL` + `last_error` |
 | `slimcode_session_compact_now(session)` | `char*` | 成功 = `{"before":N,"after":M}`（释放同上）并往队列推一条 `compacted`；失败 = `NULL` + `last_error`（历史不变）；与 `prompt` 单飞互斥 |
 | `slimcode_session_abort(session)` | `void` | 任意线程、任意时刻可调；只碰取消令牌、不等会话锁；无回合 / `NULL` / 未知句柄 = no-op；既不设也不清 `last_error` |
@@ -930,7 +933,9 @@ thread-local 错误、线程语义与 ABI 版本（当前 1；只有不兼容的
 { "cwd": "/path", "persist": true, "session_id": "slimcode-…",
   "base_url": "http://…", "model": "…", "api_key": "…",
   "cache": false, "home": "/path/to/slimcode-home",
-  "system_prompt": "…", "system_prompt_exact": false }
+  "system_prompt": "…", "system_prompt_exact": false,
+  "thinking": true, "temperature": 0.7,
+  "run_config": { "parallel_tools": true, "max_iterations": 10, "timeout_ms": 5000 } }
 ```
 
 - 前八个字段省略时回落 SDK 的四层配置解析（显式选项 > 环境变量 > `config.toml` > 默认值）；
@@ -949,14 +954,26 @@ thread-local 错误、线程语义与 ABI 版本（当前 1；只有不兼容的
   布尔。**exact 模式开** = provider 收到的 system message 就是这段文本（没给 `system_prompt`
   时是 SDK 默认 base prompt），不追加 `## Environment` / `## Project context` / `## Skills`；
   **exact 模式关（默认）** = 宿主文本当 base，那三段照常追加在后面。
+- `thinking`（bool）/ `temperature`（number）是循环迭代请求的静态默认，镜像 SDK 的
+  `with_thinking` / `with_temperature`；省略即 SDK 默认（thinking 开、temperature 不上线）。
+  嵌套 `run_config` 镜像 `RunConfig`：`parallel_tools`（bool，默认 true）、`max_iterations`
+  （非负整数，默认无上限）、`timeout_ms`（非负整数毫秒，转 `Duration`，默认无超时）。
+  `run_config` 只给部分字段时从 SDK 默认出发只覆盖给定字段；`deny_unknown_fields` 在顶层与
+  `run_config` 内都生效，`max_iterations: 0` / `timeout_ms: 0` 等边界值原样透传；全部字段都是
+  创建期配置、不持久化，续会要重发。
+- ADR-0037 另加两个**加法**符号 `slimcode_session_prompt_with_system` / `slimcode_session_chat`
+  （见上表）：前者是 exact 会话的单回合 system 覆盖，后者接收与 message 事件共用的 part JSON；
+  不新增组合 parts-plus-system 入口，ABI 版本仍为 1。回调钩子（`after_iteration` /
+  `provider_policy` / `after_turn`）与异步门面（`prompt_async` / `event_stream`）仍是 SDK 专属，
+  C 面没有 callback ABI；宿主继续自己 pump 事件队列。
 - bridge 不做归一化：空的、超长的、CJK 的字符串原样过线，不 trim、不截断、不改写（JSON 传输当然
   要转义引号与换行，那是编码器的事，不是对值的加工）；类型不对或拼错键则是创建期错误，永不静默
   回落到默认 prompt。
 - system message 每回合重新派生、**从不**写进 Session 或它的 JSONL 日志，所以续会
   （`session_id`）必须把这两个选项再发一遍才能拿回同一段 system message；回合末压缩用自己固定的
   摘要 system message，exact 模式只管 agent 回合的请求，不管压缩摘要；
-- 纯增量 JSON 面：不加符号、不动 `abi_version` 与头文件 guard，省略两个字段的老宿主 system
-  message 一个字节都不变。
+- 两个 system prompt 字段本身是纯增量 JSON 面：省略它们的老宿主 system message 一个字节都不变；
+  后续 ADR-0037 的两个符号也是加法的，不动 `abi_version` 与头文件 guard。
 
 #### 事件 JSON（`slimcode_session_next_event`）
 
@@ -982,7 +999,9 @@ thread-local 错误、线程语义与 ABI 版本（当前 1；只有不兼容的
 
 - `message.message` 用会话日志的 `AgentMessage` 形状（`{"kind":"llm",…}` /
   `{"kind":"compact_summary",…}`），因此队列、`messages_json` 与 JSONL 会话日志可以共用一个
-  解码器；用户 prompt 与工具结果的 `usage` 为 `null`，assistant 回复带本请求的 usage；
+  解码器；user 消息的 `parts` 可含 text / image（`{"type":"image","data_url":"…"}`），与
+  `slimcode_session_chat` 的输入同形；用户 prompt 与工具结果的 `usage` 为 `null`，assistant
+  回复带本请求的 usage；
 - 交付的 steering / follow-up 消息就是普通的用户 `message` 事件（见上文「排队用户输入」），
   **没有**标记字段，看上去与手敲的 prompt 一模一样——重放区分不出二者；
 - `usage.usage` 是 `TokenUsage` 的 serde 序列化：端点没报 `prompt_tokens_details` 时该字段是
@@ -1083,6 +1102,10 @@ gui/
 └── ui/                   # React + Vite + Tailwind 前端（自己的 package.json / tsconfig / vite.config）
 ```
 
+ADR-0037 没有给 `src-tauri/src` 增加新文件：`chat` 命令与设置字段落在既有 `commands.rs` /
+`controller.rs` / `settings.rs` 上；前端新增的只是组件 DOM 单测
+`ui/src/components/{InputBox,SettingsModal,Transcript}.test.tsx`。
+
 宿主逻辑收敛在纯 Rust 的 `AppController`（`controller.rs`）上，Tauri command 只是它的薄壳转发层
 ——所有可测逻辑不依赖 Tauri 运行时。
 
@@ -1124,11 +1147,23 @@ gui/
   按项目分区的会话仓库），所以 `tauri dev` 下是 `gui/src-tauri`（Tauri 在那儿起 `cargo run`），
   要验证真实项目空间就从目标目录直接跑打包后的二进制；v1 无目录选择器（规格未要求）；
 - **设置**：`gui.toml`（slimcode_home 下）存 `model` / `base_url` / `cache` / 可选 `api_key`，
-  启动读出作为 SDK overrides 传入；**绝不写 `config.toml`**（那是 CLI/TUI/GUI 共享的第三层，
-  GUI 写它会静默改变其它前端行为）；api_key v1 明文 + 0600，Keychain 为 v2 增强；
+  以及 ADR-0037 的全量会话设置：`system_prompt`、`system_prompt_exact`、`thinking`（UI 三态
+  Default / On / Off，Default 让字段缺席）、`temperature`，和 `[run_config]` 表里的
+  `parallel_tools` / `max_iterations` / `timeout_ms`（毫秒）。缺席字段保持缺席、回落 SDK 默认；
+  设置变更走既有「重建当前会话并按 id 续会」路径，历史不丢。Card 生成仍用自己的 provider 配置与
+  固定 thinking-off，不读这些字段；GUI 只有会话级 system prompt，无单回合覆盖（`prompt_with_system`
+  仅 FFI），也不装 SDK 的回调钩子 / 异步门面。**绝不写 `config.toml`**（那是 CLI/TUI/GUI 共享的
+  第三层，GUI 写它会静默改变其它前端行为）；api_key v1 明文 + 0600，Keychain 为 v2 增强；
+- **多模态输入**：composer 支持剪贴板粘贴图片、文件选择器与拖拽，只收 `image/*`、前端编码成
+  `data:` URL，带可移除预览，不设数量 / 体积上限（provider 自有边界）；文本 part 先、图片按附着
+  顺序在后，图片-only 消息跳过 `/skill:name` 预处理，其余 skills 逻辑只作用于文本 part。发送走
+  Tauri `chat(parts, channel)` 命令（`prompt` 保留并委托），宿主仍按单飞 / 订阅 / 取消 / worker
+  状态机处理，wire 事件无新增变体；
 - **渲染**：user 消息一律按普通 user block 渲染——投递后的 steering / follow-up 与亲手敲的
-  prompt 在回放里不可区分（无标签，见上面“回放诚实”一项），前端不做任何猜测性标注；
-  assistant 正文走 markdown（CommonMark + GFM，ADR-0028）：单一 `Markdown` 组件（`react-markdown` + `remark-gfm`、`skipHtml`）在渲染时解析，Block 模型仍只存原始文本，所以直播与 resume 回放同构；标题保留 `#`×N 作为 Heading marker，字号只做两档；围栏代码块带语言标签、正文 sans / 代码 mono；`http(s)` 链接经 `tauri-plugin-opener`（宿主已注册；capability 只授 `opener:allow-open-url` 且 scope 限 `http(s)`，不含文件管理器 reveal）开系统浏览器，其余 target 调用 `preventDefault` 后不跳转；图片不渲染（`img` → alt 文本占位，避免 CSP 为 null 时模型输出引发远程请求）；GFM 的任务列表勾选框降级为 `☐`/`☑` 文本、脚注引用降级为字面 `[^id]` 并丢弃其定义（否则会出现模型没写过的 “Footnotes” 标题，破坏 marker 计数）；流式不再拼 `▌` 光标；
+  prompt 在回放里不可区分（无标签，见上面“回放诚实”一项），前端不做任何猜测性标注；user 消息
+  的 image part 在转录里渲染为缩略图，仅当 `data_url` 以 `data:image/` 开头，其他 scheme 显示占位
+  标签而不放进 DOM（会话日志可能来自别的宿主，webview 的 CSP 为 null）；直播与 resume 同构；
+  assistant 正文走 markdown（CommonMark + GFM，ADR-0028）：单一 `Markdown` 组件（`react-markdown` + `remark-gfm`、`skipHtml`）在渲染时解析，Block 模型仍只存原始文本，所以直播与 resume 回放同构；标题保留 `#`×N 作为 Heading marker，字号只做两档；围栏代码块带语言标签、正文 sans / 代码 mono；`http(s)` 链接经 `tauri-plugin-opener`（宿主已注册；capability 只授 `opener:allow-open-url` 且 scope 限 `http(s)`，不含文件管理器 reveal）开系统浏览器，其余 target 调用 `preventDefault` 后不跳转；assistant Markdown 里的远程图片仍不渲染（`img` → alt 文本占位，避免 CSP 为 null 时模型输出引发远程请求；这与上面的 user 图片 part 缩略图是两条路径）；GFM 的任务列表勾选框降级为 `☐`/`☑` 文本、脚注引用降级为字面 `[^id]` 并丢弃其定义（否则会出现模型没写过的 “Footnotes” 标题，破坏 marker 计数）；流式不再拼 `▌` 光标；
 - **卡片区（Card view，ADR-0030）**：`cards.rs` 承载这条旁路——`CardController`（自己的 `Arc<Mutex<CardRuntime>>`，与 `ControllerInner` 分开锁：生成在 fragment 流上跑，而回合可能持着会话锁）、`CardStore`（宿主侧镜像）、`Framing`（kind 行识别）与 `generate`：
   - **触发**：worker 里 `session.prompt()` 返回 `Completed` 后调 `cards.generate(...)`；`Cancelled` / `Err` 不触发。下一次 `prompt` 开始即 `cards.cancel()`（只取消、不 join，绝不阻塞网络读），`dispose` 才 join 全部；单飞（已有生成在跑时 `regenerate_cards` 报 `already running`）。
   - **事件表**：`card_begin{card_id}` / `card_op{card_id, op}` / `card_end{card_id, ok}` / `cards_snapshot{cards}`，统一以 `kind` 作 tag（snake_case）；`card_id` 就是 Card kind。`subscribe_cards(channel, system_prompt)` 返回 `Vec<CardSnapshot>`，所以窗口重载靠同一次订阅恢复；新/切/删会话后宿主 `reseed()` 并推空快照。
@@ -1160,8 +1195,12 @@ gui/
   `rm -f /tmp/slimcode-gui-dev/shot.png /tmp/slimcode-gui-dev/shot.error; touch /tmp/slimcode-gui-dev/trigger`，
   然后等 `shot.png` 出现（存在即成功，`shot.error` 即失败）。这段代码在 release 构建与非 macOS 上完全不存在
   （`cfg(all(debug_assertions, target_os = "macos"))`）；前端与 agent 的工具面都碰不到它 —— 图是给开发
-  harness 看的，devshot 抓的是宿主侧 GUI 画面；SDK 的 `chat` 入口已支持经 `Part::Image` 传图（ADR-0035），
-  但 GUI 前端与 FFI 消费面仍是文本，不渲染图片。
+  harness 看的，devshot 抓的是宿主侧 GUI 画面；ADR-0037 之后 FFI 的 `slimcode_session_chat` 与 GUI 的
+  `chat` 命令都已接收 part 列表（含 `Part::Image`），composer 可粘贴 / 选择 / 拖拽图片，转录只给
+  `data:image/` 的 user part 画缩略图（其余 scheme 占位）；assistant Markdown 的远程图片仍不加载。
+  回调钩子（`after_iteration` / `provider_policy` / `after_turn`）、async facade
+  （`prompt_async` / `event_stream`）、callback ABI、组合 parts-plus-system FFI 调用与 GUI 单回合
+  system 覆盖都刻意不做，均属 SDK 专属或超出当前契约。
   注：objc2 那几个依赖无法同样按 `debug_assertions` 门控（Cargo 的 `target.'cfg(..)'.dependencies` 不接受该
   值），所以 macOS release 构建仍会编译这些绑定，只是模块被 dead-strip。
 - **规格**：`.scratch/gui/spec.md`（Tauri command 面、wire 事件表、验收标准）；`.scratch/gui-cards/spec.md`（Card view：catalog/registry、SpecStream op 双端 apply、kind 词表与 LRU 上限、事件表、失败语义）。

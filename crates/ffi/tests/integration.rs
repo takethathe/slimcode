@@ -18,6 +18,9 @@ mod common;
 #[path = "abi_contract.rs"]
 mod abi_contract;
 
+#[path = "chat_contract.rs"]
+mod chat_contract;
+
 #[path = "compact_now.rs"]
 mod compact_now;
 
@@ -30,8 +33,14 @@ mod lifecycle;
 #[path = "persistence.rs"]
 mod persistence;
 
+#[path = "session_options_contract.rs"]
+mod session_options_contract;
+
 #[path = "steering.rs"]
 mod steering;
+
+#[path = "system_override_contract.rs"]
+mod system_override_contract;
 
 #[path = "system_prompt_contract.rs"]
 mod system_prompt_contract;

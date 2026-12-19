@@ -4,6 +4,7 @@ import type {
   GuiQueueEvent,
   GuiSettings,
   GuiWireEvent,
+  Part,
   PendingMessages,
   SessionInfo,
   SessionSnapshot,
@@ -59,6 +60,14 @@ export const api = {
     const channel = new Channel<GuiWireEvent>();
     channel.onmessage = onEvent;
     return invoke("prompt", { text, channel }).then(() => undefined);
+  },
+
+  /** Run one turn from content parts (text and/or images), streaming wire
+   * events to `onEvent` (ADR-0037 D5). */
+  chat(parts: Part[], onEvent: (event: GuiWireEvent) => void): Promise<void> {
+    const channel = new Channel<GuiWireEvent>();
+    channel.onmessage = onEvent;
+    return invoke("chat", { parts, channel }).then(() => undefined);
   },
 
   /** Force an on-demand compaction, streaming wire events to `onEvent`. */

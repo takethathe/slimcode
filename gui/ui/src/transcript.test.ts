@@ -7,7 +7,7 @@ import {
   type Block,
 } from "./transcript";
 import { INTERCEPTED_COMMANDS } from "./commands";
-import type { AgentMessage, GuiWireEvent } from "./types";
+import type { AgentMessage, GuiWireEvent, Part } from "./types";
 
 // A `<skill>` block as the backend injects it for a user trigger, with an
 // optional trailing task argument after `</skill>`.
@@ -263,5 +263,56 @@ describe("resume replay parity (ticket 05)", () => {
     ];
     const blocks = blocksFromHistory(messages);
     expect(blocks.find((b) => b.kind === "tool")).toMatchObject({ kind: "tool", status: "ok" });
+  });
+});
+
+// Ticket 05: image parts travel inside user messages on both the live wire
+// and a resumed snapshot; the reducer must keep their data URLs in order and
+// never try to read `.text` off an image part.
+describe("user image parts in the transcript reducer (ticket 05)", () => {
+  const dataUrl = "data:image/png;base64,AAA";
+  const otherUrl = "https://example.com/tracker.png";
+
+  function partsEvent(parts: Part[]): GuiWireEvent {
+    return {
+      kind: "message",
+      message: { kind: "llm", role: "user", parts },
+      usage: null,
+    };
+  }
+
+  it("keeps mixed text and image parts from a live message in order", () => {
+    const [block] = reduceTranscript([], [
+      partsEvent([
+        { type: "text", text: "look at this" },
+        { type: "image", data_url: dataUrl },
+        { type: "image", data_url: otherUrl },
+      ]),
+    ]);
+    expect(user(block).text).toBe("look at this");
+    expect(user(block).images).toEqual([dataUrl, otherUrl]);
+  });
+
+  it("keeps an image-only message, with no text and no chip", () => {
+    const [block] = reduceTranscript([], [
+      partsEvent([{ type: "image", data_url: dataUrl }]),
+    ]);
+    expect(user(block).text).toBe("");
+    expect(user(block).chip).toBeNull();
+    expect(user(block).images).toEqual([dataUrl]);
+  });
+
+  it("replays the same image parts from resumed history as the live stream", () => {
+    const parts = [
+      { type: "text" as const, text: "hi" },
+      { type: "image" as const, data_url: dataUrl },
+    ];
+    const messages: AgentMessage[] = [{ kind: "llm", role: "user", parts }];
+    const replayed = user(blocksFromHistory(messages)[0]);
+    const live = user(reduceTranscript([], [partsEvent(parts)])[0]);
+    expect(replayed.text).toBe("hi");
+    expect(replayed.images).toEqual([dataUrl]);
+    // Block ids are allocated per reduction, so compare the observable shape.
+    expect({ ...live, id: replayed.id }).toEqual(replayed);
   });
 });

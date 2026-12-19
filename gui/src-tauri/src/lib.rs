@@ -100,6 +100,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             commands::get_session,
             commands::complete,
             commands::prompt,
+            commands::chat,
             commands::cancel,
             commands::steer,
             commands::follow_up,

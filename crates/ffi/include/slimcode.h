@@ -39,6 +39,17 @@
  * return code or ownership rule changes incompatibly.
  *
  * ---------------------------------------------------------------------------
+ * SDK-only surface
+ * ---------------------------------------------------------------------------
+ *
+ * Callback hooks (`after_iteration`, `provider_policy` and `after_turn`) and
+ * the async facade (`prompt_async` / `event_stream`) are SDK-only and are
+ * intentionally absent from this C ABI: no C callback is introduced, and a
+ * host pumps the event queue itself from its own thread. This is the same
+ * queue-over-callback version policy stated above; a future callback-based
+ * subscription would be an additive symbol, not a reason to bump the version.
+ *
+ * ---------------------------------------------------------------------------
  * Errors, return codes and ownership
  * ---------------------------------------------------------------------------
  *
@@ -138,7 +149,14 @@
  *     "cache": false,              // explicit-cache flag override
  *     "home": "/path/to/home",     // pin the slimcode home (sessions/skills/…)
  *     "system_prompt": "…",        // host-owned base system message text
- *     "system_prompt_exact": false // send that base alone (default false)
+ *     "system_prompt_exact": false, // send that base alone (default false)
+ *     "thinking": true,             // static provider thinking (SDK default on)
+ *     "temperature": 0.7,           // static sampling temperature (SDK default unset)
+ *     "run_config": {               // loop guardrails (optional)
+ *       "parallel_tools": true,     // concurrent tool batches (SDK default true)
+ *       "max_iterations": 10,       // non-negative iteration cap (SDK default unset)
+ *       "timeout_ms": 5000          // non-negative milliseconds (SDK default unset)
+ *     }
  *   }
  *
  * The eight fields above `system_prompt` fall through to the SDK's four-layer
@@ -175,6 +193,18 @@
  *
  * Both fields are additive JSON surface: no new symbol, no ABI version change.
  *
+ * `thinking` (bool) and `temperature` (number) are static defaults for loop
+ * iteration requests only; omitted means the SDK default (thinking on, no
+ * temperature on the wire). The optional `run_config` object carries
+ * `parallel_tools` (bool), `max_iterations` (non-negative integer) and
+ * `timeout_ms` (non-negative integer milliseconds, converted to a Duration).
+ * When `run_config` is present but only some fields are given, it starts from
+ * the SDK's `RunConfig` defaults and overrides only the supplied fields.
+ * Boundary values such as `max_iterations: 0` and `timeout_ms: 0` pass through
+ * unchanged. Unknown keys are rejected at both levels, and wrong types are
+ * rejected too; every one of these fields is creation-time only and is never
+ * persisted, so a resumed session must be given the same options again.
+ *
  * ---------------------------------------------------------------------------
  * Events JSON (slimcode_session_next_event)
  * ---------------------------------------------------------------------------
@@ -187,7 +217,7 @@
  *   {"kind":"text","text":"…"}
  *   {"kind":"tool_start","tool_call_id":"…","name":"…","arguments":"{…}"}
  *   {"kind":"tool_result","tool_call_id":"…","name":"…","ok":true,"result":"…"}
- *   {"kind":"stop","reason":"completed"|"cancelled"}
+ *   {"kind":"stop","reason":"completed"|"cancelled"|"max_iterations"|"timeout"}
  *   {"kind":"usage","usage":{"prompt_tokens":0,"completion_tokens":0,
  *                            "total_tokens":0,
  *                            "prompt_tokens_details":{"cached_tokens":0,
@@ -195,7 +225,7 @@
  *   // `prompt_tokens_details` is null, not a zeroed object, when the endpoint
  *   // reported no details.
  *   {"kind":"message","message":{"kind":"llm","…":"…"},"usage":null}
- *   {"kind":"turn_finished","stop_reason":"completed"|"cancelled"}
+ *   {"kind":"turn_finished","stop_reason":"completed"|"cancelled"|"max_iterations"|"timeout"}
  *   {"kind":"compacted","before":0,"after":0}
  *
  * `message.message` uses the persisted session-log shape ({"kind":"llm",…} /
@@ -217,7 +247,9 @@
  * `text` items, then the assistant `message` (with its usage) followed by the
  * `usage` item, then `stop`, and finally `turn_finished` — the authoritative
  * end of the turn, always last (a turn-end auto-compaction's `compacted` may
- * follow it). A turn that failed before reaching the provider has no `stop`
+ * follow it). A `max_iterations` / `timeout` guardrail stop is a control stop,
+ * not an error: the turn call returns 0 and the exact reason is on these
+ * events. A turn that failed before reaching the provider has no `stop`
  * and no `turn_finished`; the prompt return code plus slimcode_last_error()
  * carry the failure.
  *
@@ -270,9 +302,11 @@ void* slimcode_session_create(const char* options_json);
  * worker thread and pumps slimcode_session_next_event() on its UI thread.
  *
  * Returns:
- *    0  Completed: the model produced a final answer; the turn's events
- *       (including one `message` event per history entry and a final
- *       {"kind":"turn_finished","stop_reason":"completed"}) are queued.
+ *    0  Completed: the turn ended under control — a final answer or a
+ *       `max_iterations` / `timeout` guardrail stop (returned as 0 just like
+ *       the text prompt). The events are queued, including one `message`
+ *       event per history entry and a final `turn_finished` whose
+ *       `stop_reason` carries the exact stop.
  *    1  Cancelled: abort / dispose interrupted the turn. Text streamed so far
  *       was delivered as display events but does not enter history;
  *       last_error stays empty (cancellation is not an error).
@@ -284,6 +318,63 @@ void* slimcode_session_create(const char* options_json);
  * returns -1 immediately.
  */
 int32_t slimcode_session_prompt(void* session, const char* text);
+
+/*
+ * Run one turn like slimcode_session_prompt, but with `system` replacing the
+ * session's base system message for this turn only (the SDK's Exact system
+ * prompt override). Only exact-mode sessions accept it: a non-exact session
+ * fails with -1 and the SDK's own message in slimcode_last_error(). The FFI
+ * does not reimplement or soften that rule.
+ *
+ * `system` must be a NUL-terminated UTF-8 C string; NULL (or invalid UTF-8)
+ * fails with -1, while an empty string is a valid exact system message. The
+ * text is passed through byte-for-byte and is never stored in the session's
+ * history or JSONL log: the next slimcode_session_prompt uses the session's
+ * base again. Events, history and usage follow the prompt contract.
+ *
+ * Return codes and error clearing are identical to slimcode_session_prompt:
+ *   0  Completed (a guardrail stop also returns 0, with the exact reason on
+ *      the `turn_finished` event);
+ *   1  Cancelled (not an error);
+ *  -1  error.
+ * This symbol is additive; the ABI version stays 1.
+ */
+int32_t slimcode_session_prompt_with_system(void* session, const char* text, const char* system);
+
+/*
+ * Run one whole agent turn from a JSON array of content parts (synchronous).
+ * This mirrors the SDK's `AgentSession::chat(Vec<Part>)`; there is no
+ * combined parts-plus-system entry point.
+ *
+ * `parts_json` is a NUL-terminated UTF-8 C string holding a JSON array of Part
+ * objects in the SDK serde shape (the same shape message events and the JSONL
+ * log use), for example:
+ *
+ *   [{"type":"text","text":"describe this"},
+ *    {"type":"image","data_url":"data:image/png;base64,..."}]
+ *
+ * `{"type":"text","text":"..."}` is a text part and
+ * `{"type":"image","data_url":"..."}` is an image part. Parts are forwarded in
+ * array order; `data_url` values pass through verbatim with no mime/base64
+ * validation or rewriting by the library. An image-only array is accepted when
+ * the SDK accepts it.
+ *
+ * Returns the same codes as slimcode_session_prompt:
+ *    0  Completed: the turn ended under control (a final answer or a
+ *       `max_iterations` / `timeout` guardrail stop, both returned as 0); the
+ *       events are queued, ending with `turn_finished` whose `stop_reason`
+ *       carries the exact stop.
+ *    1  Cancelled: abort / dispose interrupted the turn; last_error stays
+ *       empty (cancellation is not an error).
+ *   -1  Error: a NULL / invalid-UTF-8 `parts_json`, malformed JSON, an empty
+ *       or all-empty-text part array (rejected by the SDK), a null / disposed
+ *       handle, a concurrent turn, or a provider / tool failure. The reason is
+ *       in slimcode_last_error(); the session stays usable.
+ *
+ * Single-flight: a concurrent prompt / chat (or compact_now) on the same
+ * handle returns -1 immediately.
+ */
+int32_t slimcode_session_chat(void* session, const char* parts_json);
 
 /*
  * Take the next queued event (one JSON object; release it with

@@ -37,6 +37,16 @@
 //! added without touching any of the thirteen symbols above it, so the ABI
 //! version stays 1.
 //!
+//! Ticket 02 (the per-turn override, [`abi::system_prompt`]):
+//! `slimcode_session_prompt_with_system`, an additive mirror of the SDK's
+//! exact-mode override. It shares the `prompt` return codes and error rules
+//! without changing any existing symbol or the ABI version.
+//!
+//! SDK adaptation ticket 03 ([`abi::chat`]): `slimcode_session_chat`, an
+//! additive mirror of the SDK's part-based chat entry (ADR-0037 D1). It takes
+//! a JSON array of `Part` objects and keeps the same `0` / `1` / `-1` return
+//! codes and `last_error` conventions as `prompt`; the ABI version stays 1.
+//!
 //! The crates 02–06 own are declared as empty placeholders on purpose: each of
 //! those tickets fills exactly one file, so their parallel branches never
 //! contend on `abi/mod.rs`.

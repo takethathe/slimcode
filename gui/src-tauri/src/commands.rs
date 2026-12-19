@@ -4,6 +4,7 @@
 //! validates nothing beyond what the controller reports; all host logic lives
 //! in the pure-Rust controller so it is testable off the Tauri runtime.
 
+use slimcode_sdk::Part;
 use tauri::State;
 use tauri::ipc::Channel;
 
@@ -53,6 +54,7 @@ pub fn complete(state: State<'_, AppController>, input: String) -> Vec<Completio
 }
 
 /// Run one whole turn for `text`, streaming `GuiWireEvent`s over `channel`.
+/// Kept for existing callers; the text becomes one text part for `chat`.
 #[tauri::command]
 pub fn prompt(
     state: State<'_, AppController>,
@@ -60,6 +62,20 @@ pub fn prompt(
     channel: Channel<GuiWireEvent>,
 ) -> Result<(), String> {
     state.prompt(&text, move |event| {
+        // Best-effort: a dead webview (window closed) must not abort the turn.
+        let _ = channel.send(event);
+    })
+}
+
+/// Run one whole turn from a list of content parts (text and/or images),
+/// streaming `GuiWireEvent`s over `channel` (ADR-0037 D5).
+#[tauri::command]
+pub fn chat(
+    state: State<'_, AppController>,
+    parts: Vec<Part>,
+    channel: Channel<GuiWireEvent>,
+) -> Result<(), String> {
+    state.chat(parts, move |event| {
         // Best-effort: a dead webview (window closed) must not abort the turn.
         let _ = channel.send(event);
     })

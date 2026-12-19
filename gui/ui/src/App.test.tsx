@@ -40,6 +40,7 @@ const host = vi.hoisted(() => ({
   getSettings: vi.fn(),
   setSettings: vi.fn(),
   prompt: vi.fn(),
+  chat: vi.fn(),
   steer: vi.fn(),
   followUp: vi.fn(),
   clearPending: vi.fn(),
@@ -451,6 +452,27 @@ describe("Todo panel from the Session snapshot", () => {
   });
 });
 
+// Ticket 05: every send goes through the host's chat entry (text-only sends
+// carry one text part, so their behavior stays equivalent to `prompt`).
+describe("Chat entry from the composer", () => {
+  it("sends a text-only message as one text part through api.chat", async () => {
+    await mountApp();
+    fireEvent.change(screen.getByRole("textbox"), {
+      target: { value: "hello chat" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Send" }));
+
+    await waitFor(() =>
+      expect(host.chat).toHaveBeenCalledWith(
+        [{ type: "text", text: "hello chat" }],
+        expect.any(Function),
+      ),
+    );
+    expect(host.prompt).not.toHaveBeenCalled();
+    expect((screen.getByRole("textbox") as HTMLTextAreaElement).value).toBe("");
+  });
+});
+
 // Ticket 05: the composer's entry points into the steering / follow-up queues
 // (ADR-0033 D3/D5). These drive the real <App> wiring — the composer's props,
 // the submit routing and the queue channel — not just the reducer.
@@ -459,16 +481,16 @@ describe("Steering and follow-up from the composer", () => {
     return screen.getByRole("textbox") as HTMLTextAreaElement;
   }
 
-  // Start a turn through the composer: `prompt` resolves immediately but the
+  // Start a turn through the composer: `chat` resolves immediately but the
   // turn stays running until the host sends `turn_finished` / `error`.
   async function startTurn(text = "first question"): Promise<void> {
     fireEvent.change(composer(), { target: { value: text } });
     fireEvent.click(screen.getByRole("button", { name: "Send" }));
-    await waitFor(() => expect(host.prompt).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(host.chat).toHaveBeenCalledTimes(1));
     expect(screen.getByRole("button", { name: "Steer" })).toBeTruthy();
   }
 
-  it("routes a submit while a turn runs to steering, not to a second prompt", async () => {
+  it("routes a submit while a turn runs to steering, not to a second chat", async () => {
     await mountApp();
     await startTurn();
     // Accepted text leaves the composer once the host took it.
@@ -480,7 +502,7 @@ describe("Steering and follow-up from the composer", () => {
     await waitFor(() =>
       expect(host.steer).toHaveBeenCalledWith("also check the tests"),
     );
-    expect(host.prompt).toHaveBeenCalledTimes(1);
+    expect(host.chat).toHaveBeenCalledTimes(1);
     expect(composer().value).toBe("");
   });
 
@@ -575,5 +597,123 @@ describe("Steering and follow-up from the composer", () => {
     // The host prunes a delivered entry and publishes the emptied list.
     act(() => emitQueue?.({ kind: "queue", steering: [], follow_up: [] }));
     expect(screen.queryByText("Queued (1)")).toBeNull();
+  });
+});
+
+// Ticket 06: the App owns attachment state and assembles the chat parts. Drive
+// images in through the real file-picker channel so the data: URL the test
+// asserts is the one the preview actually rendered, not a re-computation.
+describe("Image attachments in the send path", () => {
+  async function attach(
+    name: string,
+    type = "image/png",
+    body = "image-bytes",
+  ): Promise<string> {
+    const input = document.querySelector(
+      'input[type="file"]',
+    ) as HTMLInputElement;
+    await act(async () => {
+      fireEvent.change(input, { target: { files: [new File([body], name, { type })] } });
+    });
+    await waitFor(() => expect(screen.getByRole("img", { name })).toBeTruthy());
+    return (screen.getByRole("img", { name }) as HTMLImageElement).getAttribute(
+      "src",
+    ) as string;
+  }
+
+  it("sends text first, then images in attachment order", async () => {
+    await mountApp();
+    const first = await attach("one.png", "image/png", "AAA");
+    const second = await attach("two.png", "image/png", "BBB");
+    expect(first).not.toBe(second);
+
+    fireEvent.change(screen.getByRole("textbox"), {
+      target: { value: "look at these" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Send" }));
+
+    await waitFor(() => expect(host.chat).toHaveBeenCalledTimes(1));
+    expect(host.chat).toHaveBeenCalledWith(
+      [
+        { type: "text", text: "look at these" },
+        { type: "image", data_url: first },
+        { type: "image", data_url: second },
+      ],
+      expect.any(Function),
+    );
+  });
+
+  it("sends only image parts when the text is empty", async () => {
+    await mountApp();
+    const src = await attach("only.png");
+    const send = screen.getByRole("button", { name: "Send" }) as HTMLButtonElement;
+    expect(send.disabled).toBe(false);
+
+    fireEvent.click(send);
+
+    await waitFor(() =>
+      expect(host.chat).toHaveBeenCalledWith(
+        [{ type: "image", data_url: src }],
+        expect.any(Function),
+      ),
+    );
+  });
+
+  it("excludes a removed attachment from the sent parts", async () => {
+    await mountApp();
+    const keep = await attach("keep.png", "image/png", "KEEP");
+    await attach("drop.png", "image/png", "DROP");
+    fireEvent.click(screen.getByRole("button", { name: "Remove drop.png" }));
+    await waitFor(() =>
+      expect(screen.queryByRole("img", { name: "drop.png" })).toBeNull(),
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Send" }));
+
+    await waitFor(() =>
+      expect(host.chat).toHaveBeenCalledWith(
+        [{ type: "image", data_url: keep }],
+        expect.any(Function),
+      ),
+    );
+  });
+
+  it("clears the previews once the host accepts the send", async () => {
+    await mountApp();
+    await attach("gone.png");
+    fireEvent.click(screen.getByRole("button", { name: "Send" }));
+
+    await waitFor(() => expect(host.chat).toHaveBeenCalledTimes(1));
+    await waitFor(() =>
+      expect(screen.queryByRole("img", { name: "gone.png" })).toBeNull(),
+    );
+  });
+
+  it("surfaces a host rejection and keeps the previews for retry", async () => {
+    host.chat.mockRejectedValue(new Error("chat rejected by host"));
+    await mountApp();
+    await attach("retry.png");
+
+    fireEvent.click(screen.getByRole("button", { name: "Send" }));
+
+    await waitFor(() => expect(screen.getByText("chat rejected by host")).toBeTruthy());
+    expect(screen.getByRole("img", { name: "retry.png" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Send" })).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Steer" })).toBeNull();
+  });
+
+  it("keeps single-flight: a submit during a running turn steers, it does not chat again", async () => {
+    await mountApp();
+    await attach("running.png");
+    fireEvent.change(screen.getByRole("textbox"), { target: { value: "first" } });
+    fireEvent.click(screen.getByRole("button", { name: "Send" }));
+    await waitFor(() => expect(host.chat).toHaveBeenCalledTimes(1));
+    expect(screen.queryByRole("img", { name: "running.png" })).toBeNull();
+
+    fireEvent.change(screen.getByRole("textbox"), { target: { value: "steer me" } });
+    fireEvent.click(screen.getByRole("button", { name: "Steer" }));
+
+    await waitFor(() => expect(host.steer).toHaveBeenCalledWith("steer me"));
+    expect(host.chat).toHaveBeenCalledTimes(1);
   });
 });

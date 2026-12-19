@@ -343,8 +343,11 @@ cd /path/to/repo
 计数与完整累计汇总），中间是转录（文本流式追加、推理可折叠、工具卡片
 带运行中 / 成功 / 失败状态且可展开看结果、压缩提示），右侧是卡片区（见下节，可折叠），
 底部是输入框（`Enter` 发送、
-`Shift+Enter` 换行，运行中可中止当前回合）。转录里不再出现逐条的 `tokens: … total` 用量行，
-用量都收进右上角 HUD（ADR-0029）。
+`Shift+Enter` 换行，运行中可中止当前回合）。输入框支持图片附件：直接粘贴剪贴板图片、用附件按钮
+（"Attach images"）选文件、或把图片拖到输入框；每张附件在发送前显示为可移除的缩略图，发送时按
+「文本在前、图片按添加顺序在后」组成多模态消息，用户消息里的图片在转录里同样以缩略图呈现
+（仅 `data:image/` URL，其他 scheme 显示占位符，不会发起远程请求）。转录里不再出现逐条的
+`tokens: … total` 用量行，用量都收进右上角 HUD（ADR-0029）。
 
 assistant 的回答按 **markdown** 渲染（CommonMark + GFM，ADR-0028）：粗体/斜体、标题、列表、引用、
 行内代码、代码块、表格各有对应排版。几处与直觉有关：
@@ -368,8 +371,9 @@ token（命令或 `/skill:name`）在框上方渲染为一枚 **Command chip**�
 GUI 只收录有对应动作的命令——`/history`、`/install-skill`、`/!!`、`/!` 不出现在候选里。提交时
 前端拦截并直接执行 `/new`（新会话）、`/compact`（压缩当前会话）、`/usage`（拉一次快照校准右上角
 HUD 并让它闪一下，不写入转录）、`/exit`（关闭窗口）、`/help`（显示
-命令列表），不触发起模型回合；其余提交都走宿主 `prompt`，经共享的 prompt preprocessing 展开，因此
-`/skill:name` 把 skill 正文（而非斜杠字面）交给模型（`/skills` 暂作普通 prompt 透传）。
+命令列表），不触发起模型回合；其余提交都走宿主 `chat`，把消息作为 part 列表（文本 + 图片附件）
+发给模型，文本部分经共享的 prompt preprocessing 展开，因此 `/skill:name` 把 skill 正文（而非斜杠
+字面）交给模型（`/skills` 暂作普通 prompt 透传）；纯图片消息跳过文本预处理。
 
 #### 卡片区（Card view）
 
@@ -400,10 +404,22 @@ model = "qwen-plus"                                               # 可选
 base_url = "https://dashscope.aliyuncs.com/compatible-mode/v1"   # 可选
 cache = true                                                     # 可选
 api_key = "sk-..."                                               # 可选，明文（写入后自动 chmod 600）
+
+system_prompt = "You are a helpful assistant."                   # 可选，宿主自带的基础系统提示
+system_prompt_exact = true                                       # 可选，默认 false；true 时只发基础提示
+thinking = false                                                 # 可选，三态：省略 = SDK 默认，true / false 强制开关
+temperature = 0.7                                                # 可选，采样温度
+
+[run_config]
+parallel_tools = true     # 可选，默认 true
+max_iterations = 10       # 可选，默认不设上限
+timeout_ms = 5000         # 可选，默认无超时；单位是毫秒
 ```
 
 未设置的字段沿用四层优先级（env / `config.toml` / 默认值）；API key 缺省同样取
-`DASHSCOPE_API_KEY`。
+`DASHSCOPE_API_KEY`。会话级设置（`system_prompt` / `system_prompt_exact` / `thinking` /
+`temperature` / `[run_config]`）在下次提示时通过「重建并恢复当前会话」生效，历史保留；它们不写入
+转录、不影响卡片生成，GUI 也没有单回合的系统提示覆盖入口。
 
 ### Skills（技能）
 

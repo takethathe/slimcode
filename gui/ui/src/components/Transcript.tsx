@@ -90,6 +90,29 @@ function BlockView({ block }: { block: Block }) {
             ) : null}
             {block.text}
           </p>
+          {block.images.length > 0 ? (
+            <div className="mt-2 flex flex-wrap gap-2">
+              {block.images.map((url, index) =>
+                url.startsWith("data:image/") ? (
+                  <img
+                    key={index}
+                    src={url}
+                    alt={`attachment ${index + 1}`}
+                    className="h-20 w-20 rounded object-cover"
+                  />
+                ) : (
+                  // A session log may come from another frontend: never put a
+                  // non-data URL into the DOM, or the webview could fetch it.
+                  <span
+                    key={index}
+                    className="rounded border border-indigo-200 px-2 py-1 text-xs text-indigo-700"
+                  >
+                    [image unavailable]
+                  </span>
+                ),
+              )}
+            </div>
+          ) : null}
         </div>
       );
     case "assistant":

@@ -31,7 +31,14 @@ export type ToolStatus = "running" | "ok" | "error";
 export type { Chip, ChipCategory } from "./chip";
 
 export type Block =
-  | { id: string; kind: "user"; text: string; chip: Chip | null }
+  | {
+      id: string;
+      kind: "user";
+      text: string;
+      chip: Chip | null;
+      /** Data URLs from the message's image parts, in call order. */
+      images: string[];
+    }
   | {
       id: string;
       kind: "assistant";
@@ -72,7 +79,7 @@ function reduceBlock(state: Block[], event: GuiWireEvent): Block[] {
       const message = event.message;
       if (message.kind !== "llm") break;
       if (message.role === "user") {
-        blocks.push(userBlock(nextId(), textOf(message)));
+        blocks.push(userBlock(nextId(), textOf(message), imageUrlsOf(message)));
       } else if (message.role === "assistant") {
         // Close the in-progress assistant block (if any).
         const last = blocks[blocks.length - 1];
@@ -200,7 +207,16 @@ export function reduceTranscript(
 }
 
 function textOf(message: Extract<AgentMessage, { kind: "llm" }>): string {
-  return message.parts.map((part) => part.text).join("");
+  return message.parts
+    .map((part) => (part.type === "text" ? part.text : ""))
+    .join("");
+}
+
+/** Image-part data URLs in call order; text parts contribute nothing. */
+function imageUrlsOf(message: Extract<AgentMessage, { kind: "llm" }>): string[] {
+  return message.parts.flatMap((part) =>
+    part.type === "image" ? [part.data_url] : [],
+  );
 }
 
 /** Parse a `<skill>` activation block. Mirrors `slimcode_app::skills::parse_skill_block`:
@@ -249,7 +265,7 @@ function leadingCommandToken(
 /** Build a user block from raw message text: detect a skill trigger first, then
  *  a command token, else plain text. Skill triggers hide the XML and show a
  *  `/{name}` chip plus any trailing task argument. */
-function userBlock(id: string, text: string): Block {
+function userBlock(id: string, text: string, images: string[] = []): Block {
   const skill = parseSkillBlock(text);
   if (skill) {
     // Slice the trailing task argument at the same boundary the parser uses
@@ -262,6 +278,7 @@ function userBlock(id: string, text: string): Block {
       kind: "user",
       chip: { category: "skill", token: `/${skill.name}` },
       text: arg,
+      images,
     };
   }
   const command = leadingCommandToken(text);
@@ -271,9 +288,10 @@ function userBlock(id: string, text: string): Block {
       kind: "user",
       chip: { category: "command", token: command.token },
       text: command.rest,
+      images,
     };
   }
-  return { id, kind: "user", chip: null, text };
+  return { id, kind: "user", chip: null, text, images };
 }
 
 /** Build the transcript from a resumed session's history. */
@@ -295,7 +313,7 @@ export function blocksFromHistory(messages: AgentMessage[]): Block[] {
       continue;
     }
     if (message.role === "user") {
-      blocks.push(userBlock(nextId(), textOf(message)));
+      blocks.push(userBlock(nextId(), textOf(message), imageUrlsOf(message)));
       continue;
     }
     if (message.role === "assistant") {

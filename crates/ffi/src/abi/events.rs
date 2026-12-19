@@ -6,8 +6,9 @@
 //! variant breaks the build); this file owns the two symbols and the queue
 //! semantics `include/slimcode.h` documents:
 //!
-//! * `prompt` is the SDK's synchronous, single-flight turn: `0` Completed,
-//!   `1` Cancelled (not an error), `-1` plus `last_error` for anything else.
+//! * `prompt` is the SDK's synchronous, single-flight turn: `0` for a turn
+//!   that ended under control (including a guardrail stop), `1` Cancelled
+//!   (not an error), `-1` plus `last_error` for anything else.
 //! * `next_event` pops the handle's queue, blocking at most `timeout_ms`
 //!   (`< 0` forever). Every `NULL` return is one of two kinds: the timeout /
 //!   empty-queue / the waiter-woke-because-dispose kind, which leaves
@@ -19,15 +20,16 @@ use std::ffi::{c_char, c_void};
 use std::ptr;
 use std::time::Duration;
 
-use slimcode_sdk::StopReason;
-
+use crate::abi::result::turn_result;
 use crate::{catch_panic, error, handle};
 
 /// `int32_t slimcode_session_prompt(void* session, const char* text)`.
 ///
-/// Runs one whole turn on the calling thread. `0` = the model produced a final
-/// answer (the turn's events are queued, ending with `turn_finished`), `1` =
-/// the turn was cancelled (not an error; `last_error` stays empty), `-1` = the
+/// Runs one whole turn on the calling thread. `0` = the turn ended under
+/// control — a final answer or a `max_iterations` / `timeout` guardrail stop
+/// (the events are queued, ending with `turn_finished` carrying the exact
+/// reason), `1` = the turn was cancelled (not an error; `last_error` stays
+/// empty), `-1` = the
 /// handle is invalid / disposed, `text` is empty, whitespace-only or not a
 /// UTF-8 C string, a turn is already running, or the turn failed (the reason
 /// is in `last_error`; the session stays usable).
@@ -49,18 +51,7 @@ pub unsafe extern "C" fn slimcode_session_prompt(session: *mut c_void, text: *co
             error::set("prompt text must be a non-NULL UTF-8 C string");
             return -1;
         };
-        match handle.session().prompt(text) {
-            Ok(StopReason::Completed) => 0,
-            Ok(StopReason::Cancelled) => 1,
-            // Guardrail stops (ticket 08) are a bot-only concern: the code
-            // preset this ABI serves leaves `max_iterations` / `timeout` unset,
-            // so they never arise here. Map any such stop to the clean code.
-            Ok(_) => 0,
-            Err(message) => {
-                error::set(message);
-                -1
-            }
-        }
+        turn_result(handle.session().prompt(text))
     })
 }
 

@@ -24,7 +24,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use slimcode_app::compaction;
 use slimcode_app::config;
@@ -34,7 +34,7 @@ use slimcode_app::skills::{
     CompletionScope, PreparedPrompt, SkillStore, complete_in, prepare_user_prompt,
 };
 use slimcode_app::{AgentMessage, Role, StopReason, TokenUsage};
-use slimcode_sdk::{AgentSession, AgentSessionOptions, create_agent_session};
+use slimcode_sdk::{AgentSession, AgentSessionOptions, Part, RunConfig, create_agent_session};
 
 use crate::cards::{
     CardController, CardEvent, CardProviderFactory, CardSink, CardSnapshot, CardTrigger,
@@ -323,12 +323,32 @@ impl AppController {
 
     /// Run one whole turn for `text` on a worker thread, streaming
     /// [`GuiWireEvent`]s into `sink` (a Tauri `Channel` in production, a
-    /// recorder in tests). Returns immediately; a failed turn surfaces as a
-    /// `GuiWireEvent::Error` at the end of the stream. Rejects while a turn
-    /// is already running ("turn already running").
+    /// recorder in tests). The text-only entry stays for existing callers and
+    /// delegates to [`Self::chat`], which owns skill preprocessing and the
+    /// whole worker state machine.
     pub fn prompt(
         &self,
         text: &str,
+        sink: impl Fn(GuiWireEvent) + Send + Sync + 'static,
+    ) -> Result<(), String> {
+        self.chat(
+            vec![Part::Text {
+                text: text.to_string(),
+            }],
+            sink,
+        )
+    }
+
+    /// Run one whole turn from a list of content parts, mirroring the SDK's
+    /// `AgentSession::chat`. A leading `/skill:name` on a **text** part is
+    /// expanded before the model sees it; image parts are forwarded verbatim,
+    /// and an image-only message skips preprocessing entirely. Returns
+    /// immediately; a failed turn surfaces as a `GuiWireEvent::Error` at the
+    /// end of the stream. Rejects while a turn is already running
+    /// ("turn already running").
+    pub fn chat(
+        &self,
+        parts: Vec<Part>,
         sink: impl Fn(GuiWireEvent) + Send + Sync + 'static,
     ) -> Result<(), String> {
         let mut inner = self.lock();
@@ -377,16 +397,13 @@ impl AppController {
         let cards = self.cards.clone();
         let card_config = provider_config(&inner.settings).ok();
         let card_factory = card_provider_factory(&inner);
-        // Prompt preprocessing (ADR-0026): a leading `/skill:name` trigger is
-        // expanded into the skill's `<skill>` block before the model sees it;
-        // plain text and un-mapped Commands pass through unchanged.
-        let skills = inner.skills.list().unwrap_or_default();
-        let text = match prepare_user_prompt(text, &skills, &session.messages()) {
-            PreparedPrompt::Skill { model_text, .. } => model_text,
-            PreparedPrompt::Prompt(text) => text,
-        };
+        // Prompt preprocessing (ADR-0026 / ADR-0037 D5) applies to text parts
+        // only: a leading `/skill:name` is expanded into the skill's `<skill>`
+        // block, while image parts pass through untouched. An image-only
+        // message has no text to preprocess and skips the skill scan entirely.
+        let parts = preprocess_parts(parts, &inner.skills, &session.messages());
         let worker = spawn_worker(session, shared, queue, sink, move |session| {
-            let reason = session.prompt(&text)?;
+            let reason = session.chat(parts)?;
             if reason == StopReason::Completed
                 && let Some(config) = card_config
             {
@@ -801,6 +818,42 @@ fn build_options(
         Some(cache) => options.with_cache(cache),
         None => options,
     };
+    // Session-only settings: creation-time SDK options, never part of
+    // `Overrides` (Card generation keeps its own provider configuration).
+    let options = match &settings.system_prompt {
+        Some(prompt) => options.with_system_prompt(prompt.clone()),
+        None => options,
+    };
+    let options = match settings.system_prompt_exact {
+        Some(exact) => options.with_system_exact(exact),
+        None => options,
+    };
+    let options = match settings.thinking {
+        Some(thinking) => options.with_thinking(thinking),
+        None => options,
+    };
+    // A non-finite temperature surfaces through `create_agent_session`'s
+    // existing error path; the GUI adds no second validation layer.
+    let options = match settings.temperature {
+        Some(temperature) => options.with_temperature(temperature),
+        None => options,
+    };
+    let options = match &settings.run_config {
+        Some(config) => {
+            // The FFI host repeats this merge from its own JSON options shape;
+            // a shared type would require an SDK change, which is out of scope.
+            let mut run_config = RunConfig::default();
+            if let Some(parallel_tools) = config.parallel_tools {
+                run_config.parallel_tools = parallel_tools;
+            }
+            run_config.max_iterations = config.max_iterations;
+            if let Some(timeout_ms) = config.timeout_ms {
+                run_config.timeout = Some(Duration::from_millis(timeout_ms));
+            }
+            options.with_run_config(run_config)
+        }
+        None => options,
+    };
     Ok((options, model))
 }
 
@@ -851,6 +904,29 @@ fn build_store(home: &Path, cwd: &Path) -> SessionStore {
 /// history cannot be resumed; it is recreated fresh instead).
 fn store_has_log(store: &SessionStore, id: &str) -> bool {
     store.session_path(id).is_ok_and(|path| path.exists())
+}
+
+/// Expand a leading `/skill:name` on each text part (ADR-0026) while leaving
+/// image parts verbatim. An image-only message never scans the skill store,
+/// so sending a screenshot cannot trigger text preprocessing side effects.
+fn preprocess_parts(parts: Vec<Part>, skills: &SkillStore, history: &[AgentMessage]) -> Vec<Part> {
+    if !parts.iter().any(|part| matches!(part, Part::Text { .. })) {
+        return parts;
+    }
+    let available = skills.list().unwrap_or_default();
+    parts
+        .into_iter()
+        .map(|part| match part {
+            Part::Text { text } => {
+                let model_text = match prepare_user_prompt(&text, &available, history) {
+                    PreparedPrompt::Skill { model_text, .. } => model_text,
+                    PreparedPrompt::Prompt(text) => text,
+                };
+                Part::Text { text: model_text }
+            }
+            other => other,
+        })
+        .collect()
 }
 
 /// The context-window usage the top bar shows — the same estimator and window
@@ -1122,6 +1198,59 @@ mod tests {
                 on_delta(delta)?;
             }
             Ok(Some(self.per_call))
+        }
+    }
+
+    /// A provider that records the parts of the last user message it was
+    /// handed, so chat-entry tests can assert what the model actually saw in
+    /// call order (text and image parts alike).
+    #[derive(Clone)]
+    struct PartRecordingProvider {
+        script: Vec<Vec<Delta>>,
+        calls: usize,
+        error: Option<String>,
+        seen_parts: Arc<Mutex<Vec<Vec<Part>>>>,
+    }
+
+    impl PartRecordingProvider {
+        fn turn() -> Self {
+            Self {
+                script: vec![vec![Delta::Text("ok".to_string()), done_stop()]],
+                calls: 0,
+                error: None,
+                seen_parts: Arc::new(Mutex::new(Vec::new())),
+            }
+        }
+
+        fn parts(&self) -> Vec<Vec<Part>> {
+            self.seen_parts.lock().expect("parts lock").clone()
+        }
+    }
+
+    impl Provider for PartRecordingProvider {
+        fn chat(
+            &mut self,
+            messages: &[Message],
+            _tools: &[ToolSpec],
+            _config: &ProviderConfig,
+            _cancel: &CancelToken,
+            on_delta: &mut dyn FnMut(Delta) -> Result<(), String>,
+        ) -> Result<Option<TokenUsage>, String> {
+            self.calls += 1;
+            if let Some(last) = messages.iter().rev().find(|m| m.role == Role::User) {
+                self.seen_parts
+                    .lock()
+                    .expect("parts lock")
+                    .push(last.parts.clone());
+            }
+            if let Some(message) = &self.error {
+                return Err(message.clone());
+            }
+            let batch = self.script.get(self.calls - 1).cloned().unwrap_or_default();
+            for delta in batch {
+                on_delta(delta)?;
+            }
+            Ok(Some(usage(1, 1)))
         }
     }
 
@@ -1534,6 +1663,142 @@ mod tests {
         let sent = provider.prompts();
         assert_eq!(sent.len(), 1);
         assert_eq!(sent[0], "hello there");
+    }
+
+    #[test]
+    fn chat_sends_text_image_and_mixed_parts_to_the_provider_in_order() {
+        let scratch = Scratch::new("chat-parts-order");
+        let provider = PartRecordingProvider::turn();
+        let controller = scratch.controller(provider.clone());
+        let recorder = Recorder::new();
+        let image = Part::image("data:image/png;base64,AAA");
+
+        controller
+            .chat(
+                vec![Part::Text {
+                    text: "describe this".to_string(),
+                }],
+                recorder.sink(),
+            )
+            .expect("text chat accepted");
+        wait_until(|| controller.state() == SessionState::Idle);
+        controller
+            .chat(vec![image.clone()], recorder.sink())
+            .expect("image chat accepted");
+        wait_until(|| controller.state() == SessionState::Idle);
+        controller
+            .chat(
+                vec![
+                    Part::Text {
+                        text: "before".to_string(),
+                    },
+                    image.clone(),
+                    Part::Text {
+                        text: "after".to_string(),
+                    },
+                ],
+                recorder.sink(),
+            )
+            .expect("mixed chat accepted");
+        wait_until(|| controller.state() == SessionState::Idle);
+
+        assert_eq!(
+            provider.parts(),
+            vec![
+                vec![Part::Text {
+                    text: "describe this".to_string(),
+                }],
+                vec![image.clone()],
+                vec![
+                    Part::Text {
+                        text: "before".to_string(),
+                    },
+                    image,
+                    Part::Text {
+                        text: "after".to_string(),
+                    },
+                ],
+            ],
+            "parts must reach the provider unchanged and in call order"
+        );
+    }
+
+    #[test]
+    fn chat_expands_a_skill_trigger_in_the_text_part_only_and_image_only_skips_it() {
+        let scratch = Scratch::new("chat-skill-text-only");
+        write_user_skill(&scratch.home, "grill", "stress-test a plan");
+        let provider = PartRecordingProvider::turn();
+        let controller = scratch.controller(provider.clone());
+        let recorder = Recorder::new();
+        let image = Part::image("data:image/png;base64,BBB");
+
+        controller
+            .chat(
+                vec![
+                    Part::Text {
+                        text: "/skill:grill be thorough".to_string(),
+                    },
+                    image.clone(),
+                ],
+                recorder.sink(),
+            )
+            .expect("mixed chat accepted");
+        wait_until(|| controller.state() == SessionState::Idle);
+        controller
+            .chat(vec![image.clone()], recorder.sink())
+            .expect("image-only chat accepted");
+        wait_until(|| controller.state() == SessionState::Idle);
+
+        let seen = provider.parts();
+        assert_eq!(seen.len(), 2, "provider saw both chats");
+        let mixed = &seen[0];
+        assert_eq!(mixed.len(), 2, "text and image parts stay distinct");
+        let Part::Text { text } = &mixed[0] else {
+            panic!("the first part must stay text: {mixed:?}");
+        };
+        assert!(
+            text.contains("<skill name=\"grill\""),
+            "the text part must carry the expanded skill block: {mixed:?}"
+        );
+        assert!(
+            !text.contains("/skill:grill"),
+            "the trigger leaked: {mixed:?}"
+        );
+        assert_eq!(mixed[1], image, "the image part must not be preprocessed");
+        assert_eq!(
+            seen[1],
+            vec![image],
+            "an image-only chat is forwarded as-is, with no text preprocessing"
+        );
+    }
+
+    #[test]
+    fn chat_streams_the_turn_and_surfaces_failures_as_error_wire_events() {
+        let scratch = Scratch::new("chat-wire");
+        let mut provider = PartRecordingProvider::turn();
+        provider.error = Some("provider exploded".to_string());
+        let controller = scratch.controller(provider);
+        let recorder = Recorder::new();
+
+        controller
+            .chat(
+                vec![Part::Text {
+                    text: "hello".to_string(),
+                }],
+                recorder.sink(),
+            )
+            .expect("chat accepted");
+        wait_until(|| controller.state() == SessionState::Idle);
+
+        let kinds: Vec<&str> = recorder.events().iter().map(kind_of).collect();
+        assert!(
+            kinds.contains(&"message"),
+            "user message must stream: {kinds:?}"
+        );
+        assert!(
+            kinds.contains(&"error"),
+            "a failed chat must end in an error wire event: {kinds:?}"
+        );
     }
 
     #[test]
@@ -2163,6 +2428,7 @@ mod tests {
                 base_url: Some("https://a.invalid/v1".into()),
                 cache: Some(true),
                 api_key: Some("sk-a".into()),
+                ..GuiSettings::default()
             })
             .expect("set settings");
 
@@ -2187,6 +2453,7 @@ mod tests {
                 base_url: Some("https://b.invalid/v1".into()),
                 cache: Some(false),
                 api_key: Some("sk-b".into()),
+                ..GuiSettings::default()
             })
             .expect("set settings");
 
@@ -2203,6 +2470,170 @@ mod tests {
                 "model-b".to_string(),
                 false
             )
+        );
+    }
+
+    #[test]
+    fn settings_change_rebuilds_session_with_new_options_and_resumes_by_id() {
+        let scratch = Scratch::new("full-settings-rebuild");
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let provider = SettingsProvider {
+            script: vec![
+                vec![text_delta("one"), done_stop()],
+                vec![text_delta("two"), done_stop()],
+            ],
+            calls: 0,
+            seen: Arc::clone(&seen),
+        };
+        let controller = scratch.controller(provider);
+        controller
+            .set_settings(GuiSettings {
+                system_prompt: Some("HOST SYSTEM A".into()),
+                system_prompt_exact: Some(true),
+                thinking: Some(false),
+                temperature: Some(0.42),
+                ..GuiSettings::default()
+            })
+            .expect("set settings A");
+
+        let recorder = Recorder::new();
+        controller
+            .prompt("first", recorder.sink())
+            .expect("first prompt");
+        wait_until(|| controller.state() == SessionState::Idle);
+        let first = controller.get_session().expect("session");
+        let first_id = first.id;
+        let first_messages = first.messages.len();
+        {
+            let calls = seen.lock().expect("seen lock");
+            assert_eq!(calls.len(), 1);
+            assert_eq!(calls[0].system, "HOST SYSTEM A");
+            assert!(!calls[0].system.contains("## Environment"));
+            assert!(
+                !calls[0].thinking,
+                "thinking: false must reach the provider"
+            );
+            assert_eq!(calls[0].temperature, Some(0.42));
+        }
+
+        // Default / non-exact / no temperature: the rebuilt session must fall
+        // back to the SDK defaults and still resume the same conversation.
+        controller
+            .set_settings(GuiSettings {
+                system_prompt: Some("HOST SYSTEM B".into()),
+                system_prompt_exact: Some(false),
+                thinking: None,
+                temperature: None,
+                ..GuiSettings::default()
+            })
+            .expect("set settings B");
+        controller
+            .prompt("second", recorder.sink())
+            .expect("second prompt");
+        wait_until(|| {
+            controller.state() == SessionState::Idle && seen.lock().expect("seen").len() >= 2
+        });
+        let second = controller.get_session().expect("session");
+        assert_eq!(second.id, first_id, "settings change must resume by id");
+        assert!(
+            second.messages.len() > first_messages,
+            "history must survive the rebuild"
+        );
+        let calls = seen.lock().expect("seen lock");
+        assert_eq!(calls.len(), 2);
+        assert!(calls[1].system.starts_with("HOST SYSTEM B"));
+        assert!(
+            calls[1].system.contains("## Environment"),
+            "non-exact mode keeps the assembled sections"
+        );
+        assert!(calls[1].thinking, "thinking: default keeps the SDK default");
+        assert_eq!(calls[1].temperature, None);
+    }
+
+    #[test]
+    fn settings_change_rebuilds_session_with_run_config_guardrails() {
+        use crate::settings::GuiRunConfig;
+
+        let scratch = Scratch::new("full-settings-guardrails");
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let provider = SettingsProvider {
+            script: vec![
+                vec![
+                    tc_start(0, "call_1", "probe"),
+                    tc_args(0, "{}"),
+                    done_tools(),
+                ],
+                vec![text_delta("done"), done_stop()],
+            ],
+            calls: 0,
+            seen: Arc::clone(&seen),
+        };
+        let controller = scratch.controller_with_tools(provider, || vec![probe_tool()]);
+
+        controller
+            .set_settings(GuiSettings {
+                run_config: Some(GuiRunConfig {
+                    parallel_tools: Some(false),
+                    max_iterations: Some(1),
+                    timeout_ms: None,
+                }),
+                ..GuiSettings::default()
+            })
+            .expect("set max_iterations");
+        let first = Recorder::new();
+        controller
+            .prompt("first", first.sink())
+            .expect("first prompt");
+        wait_until(|| controller.state() == SessionState::Idle);
+        assert_eq!(
+            first.events().into_iter().find_map(|event| match event {
+                GuiWireEvent::TurnFinished { stop_reason } => Some(stop_reason),
+                _ => None,
+            }),
+            Some(StopReason::MaxIterations),
+            "max_iterations from gui.toml must reach the loop"
+        );
+
+        controller
+            .set_settings(GuiSettings {
+                run_config: Some(GuiRunConfig {
+                    parallel_tools: None,
+                    max_iterations: None,
+                    timeout_ms: Some(0),
+                }),
+                ..GuiSettings::default()
+            })
+            .expect("set timeout_ms");
+        let second = Recorder::new();
+        controller
+            .prompt("second", second.sink())
+            .expect("second prompt");
+        wait_until(|| controller.state() == SessionState::Idle);
+        assert_eq!(
+            second.events().into_iter().find_map(|event| match event {
+                GuiWireEvent::TurnFinished { stop_reason } => Some(stop_reason),
+                _ => None,
+            }),
+            Some(StopReason::Timeout),
+            "timeout_ms from gui.toml must reach the loop as a duration"
+        );
+
+        // No run_config: the next rebuild drops both guardrails.
+        controller
+            .set_settings(GuiSettings::default())
+            .expect("clear run_config");
+        let third = Recorder::new();
+        controller
+            .prompt("third", third.sink())
+            .expect("third prompt");
+        wait_until(|| controller.state() == SessionState::Idle);
+        assert_eq!(
+            third.events().into_iter().find_map(|event| match event {
+                GuiWireEvent::TurnFinished { stop_reason } => Some(stop_reason),
+                _ => None,
+            }),
+            Some(StopReason::Completed),
+            "absent run_config must fall through to the uncapped default"
         );
     }
 
@@ -2356,6 +2787,52 @@ mod tests {
     }
 
     // --- helpers for the tests above ----------------------------------------
+
+    /// What a provider call saw at the session-settings seam: the assembled
+    /// system message plus the static thinking / temperature provider config.
+    #[derive(Clone, Debug)]
+    struct SettingsCall {
+        system: String,
+        thinking: bool,
+        temperature: Option<f32>,
+    }
+
+    /// A scripted provider that records the session-level settings reaching
+    /// the provider boundary, so the rebuild path can be asserted without
+    /// reaching into private option builders.
+    #[derive(Clone)]
+    struct SettingsProvider {
+        script: Vec<Vec<Delta>>,
+        calls: usize,
+        seen: Arc<Mutex<Vec<SettingsCall>>>,
+    }
+
+    impl Provider for SettingsProvider {
+        fn chat(
+            &mut self,
+            messages: &[Message],
+            _tools: &[ToolSpec],
+            config: &ProviderConfig,
+            _cancel: &CancelToken,
+            on_delta: &mut dyn FnMut(Delta) -> Result<(), String>,
+        ) -> Result<Option<TokenUsage>, String> {
+            let system = messages
+                .iter()
+                .find(|message| message.role == Role::System)
+                .map(Message::text_content)
+                .unwrap_or_default();
+            self.seen.lock().expect("seen lock").push(SettingsCall {
+                system,
+                thinking: config.enable_thinking,
+                temperature: config.temperature,
+            });
+            self.calls += 1;
+            for delta in self.script.get(self.calls - 1).cloned().unwrap_or_default() {
+                on_delta(delta)?;
+            }
+            Ok(Some(usage(1, 1)))
+        }
+    }
 
     /// Build a `(FakeProvider, shared seen-recorder)` pair.
     fn fake_provider(

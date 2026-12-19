@@ -74,12 +74,20 @@ a shared import.
 ### D5 — Settings live in `gui.toml` (SDK overrides), never `config.toml`; api_key plaintext 0600 in v1
 
 The GUI persists its settings in `gui.toml` under slimcode_home: `model` / `base_url` / `cache`,
-and optionally `api_key`. At startup the 宿主 reads it and passes the values to every
-`AgentSession` as the highest-precedence SDK overrides (ADR-0021's four-layer resolution:
-overrides > env > `config.toml` > defaults). It deliberately never writes `config.toml` — that file
-is the shared third layer the CLI/TUI/GUI all read, so GUI writes would silently change CLI/TUI
-behavior. `api_key` follows the repo precedent (`API key / credential`, GLOSSARY): plaintext on
-disk written with 0600 permissions; macOS Keychain is an explicit v2 enhancement, not v1.
+optionally `api_key`, and the full session configuration added by ADR-0037 — `system_prompt`,
+`system_prompt_exact`, `thinking` (tri-state: absent / `true` / `false`), `temperature`, and a
+nested `[run_config]` table with `parallel_tools` / `max_iterations` / `timeout_ms` (milliseconds).
+Every field is optional: absent stays absent and the SDK default applies. At startup the 宿主 reads
+these values and passes them to every `AgentSession` as the highest-precedence SDK overrides
+(ADR-0021's four-layer resolution: overrides > env > `config.toml` > defaults); the session-only
+fields are applied through the existing "rebuild the current session, resuming by id when a log
+exists" path, so history survives a settings change. Card generation keeps its own provider config
+and fixed thinking-off setting. The GUI exposes session-level system prompts only — no per-turn
+override (`prompt_with_system` is FFI-only), and no SDK-only hooks or async facade. It deliberately
+never writes `config.toml` — that file is the shared third layer the CLI/TUI/GUI all read, so GUI
+writes would silently change CLI/TUI behavior. `api_key` follows the repo precedent (`API key /
+credential`, GLOSSARY): plaintext on disk written with 0600 permissions; macOS Keychain is an
+explicit v2 enhancement, not v1.
 
 ### D6 — Shared session store, launch to a fresh session, picker in the left sidebar
 

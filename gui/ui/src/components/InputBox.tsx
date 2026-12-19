@@ -3,7 +3,26 @@ import { api } from "../api";
 import { INTERCEPTED_COMMANDS } from "../commands";
 import { chipCategoryForCommitted, CHIP_TONE } from "../chip";
 import { queuedEntries } from "../queue";
-import type { CompletionItem, PendingMessages } from "../types";
+import type {
+  Attachment,
+  CompletionItem,
+  NewAttachment,
+  PendingMessages,
+} from "../types";
+
+// Encode one image blob on the frontend. Non-`image/*` files are dropped here,
+// so no invalid part can reach the host; there is deliberately no count or
+// size cap — the provider owns those limits (ADR-0037 D5).
+function readImageFile(file: File, add: (item: NewAttachment) => void): void {
+  if (!file.type.startsWith("image/")) return;
+  const reader = new FileReader();
+  reader.onload = () => {
+    if (typeof reader.result === "string") {
+      add({ dataUrl: reader.result, name: file.name || "pasted image" });
+    }
+  };
+  reader.readAsDataURL(file);
+}
 
 // The bottom input bar: a multi-line textarea with Enter-to-send and
 // Shift+Enter for a newline (spec user story 21), plus the send / stop buttons
@@ -46,6 +65,9 @@ export function InputBox({
   onUsage,
   onExit,
   onHelp,
+  attachments,
+  onAddAttachment,
+  onRemoveAttachment,
 }: {
   running: boolean;
   /** The composer buffer, owned by `App` so a withdrawal can refill it. */
@@ -65,12 +87,17 @@ export function InputBox({
   onUsage: () => void;
   onExit: () => void;
   onHelp: () => void;
+  /** Images queued for the next send, owned by `App` (ticket 06). */
+  attachments: Attachment[];
+  onAddAttachment: (item: NewAttachment) => void;
+  onRemoveAttachment: (id: string) => void;
 }) {
   const [candidates, setCandidates] = useState<CompletionItem[]>([]);
   const [dismissedToken, setDismissedToken] = useState<string | null>(null);
   const [selectedValue, setSelectedValue] = useState<string | null>(null);
   const ref = useRef<HTMLTextAreaElement>(null);
   const mirrorRef = useRef<HTMLDivElement>(null);
+  const fileInputRef = useRef<HTMLInputElement>(null);
 
   // The leading `/` token: the first run of non-whitespace, but only when the
   // buffer starts with `/`. An empty string means no completion context.
@@ -173,22 +200,60 @@ export function InputBox({
     }
   }
 
+  // The three image input channels all funnel through readImageFile, so the
+  // `image/*` filter and the data: URL encoding live in exactly one place.
+  function onPaste(e: React.ClipboardEvent<HTMLTextAreaElement>): void {
+    const items = e.clipboardData?.items;
+    if (!items) return;
+    let pastedImage = false;
+    for (const item of Array.from(items)) {
+      if (item.kind !== "file" || !item.type.startsWith("image/")) continue;
+      const file = item.getAsFile();
+      if (!file) continue;
+      pastedImage = true;
+      readImageFile(file, onAddAttachment);
+    }
+    // Only swallow a paste that actually carried an image; plain text keeps
+    // the textarea's native paste behavior (including mid-turn steering).
+    if (pastedImage) e.preventDefault();
+  }
+
+  function onFileChange(e: React.ChangeEvent<HTMLInputElement>): void {
+    const files = e.target.files;
+    if (files) {
+      for (const file of Array.from(files)) readImageFile(file, onAddAttachment);
+    }
+    // Allow re-picking the same file after a preview was removed.
+    e.target.value = "";
+  }
+
+  function onDrop(e: React.DragEvent<HTMLDivElement>): void {
+    const files = e.dataTransfer?.files;
+    if (!files || files.length === 0) return;
+    e.preventDefault();
+    for (const file of Array.from(files)) readImageFile(file, onAddAttachment);
+  }
+
   function submit(mode: "send" | "follow-up"): void {
     const value = text.trim();
-    if (!value || disabled) return;
+    const hasAttachments = attachments.length > 0;
+    // Images alone are a valid message: send with an empty text part omitted.
+    if ((!value && !hasAttachments) || disabled) return;
     if (mode === "follow-up") {
-      if (running) onFollowUp(value);
+      if (running && value) onFollowUp(value);
       return;
     }
     // While a turn runs the buffer is model text: `App` routes it to `steer`
     // instead of the single-flight prompt rejection, and no Command is
     // intercepted (a `/new` mid-turn would only error).
     if (running) {
-      onSend(value);
+      if (value) onSend(value);
       return;
     }
     const command = value.split(/\s+/)[0].toLowerCase();
-    if (INTERCEPTED_COMMANDS.has(command)) {
+    // With attachments queued, a leading `/` is prompt text, not a Command —
+    // intercepting here would silently drop the attachments.
+    if (value && !hasAttachments && INTERCEPTED_COMMANDS.has(command)) {
       reset();
       if (command === "/new") onNewSession();
       else if (command === "/compact") onCompact();
@@ -239,7 +304,35 @@ export function InputBox({
   const queued = queuedEntries(pending);
 
   return (
-    <div className="relative shrink-0 border-t border-slate-200 bg-white px-4 py-3">
+    <div
+      className="relative shrink-0 border-t border-slate-200 bg-white px-4 py-3"
+      onDragOver={(e) => e.preventDefault()}
+      onDrop={onDrop}
+    >
+      {attachments.length > 0 ? (
+        <ul
+          aria-label="Attachments"
+          className="mx-auto mb-2 flex max-w-3xl flex-wrap gap-2"
+        >
+          {attachments.map((a) => (
+            <li
+              key={a.id}
+              className="relative overflow-hidden rounded-lg border border-slate-200 bg-slate-50"
+            >
+              <img src={a.dataUrl} alt={a.name} className="h-16 w-16 object-cover" />
+              <button
+                type="button"
+                aria-label={`Remove ${a.name}`}
+                title={`Remove ${a.name}`}
+                onClick={() => onRemoveAttachment(a.id)}
+                className="absolute right-0 top-0 rounded-bl bg-white/90 px-1 text-xs text-slate-700 hover:bg-white"
+              >
+                ×
+              </button>
+            </li>
+          ))}
+        </ul>
+      ) : null}
       {popupOpen ? (
         <div className="absolute bottom-full left-4 right-4 z-10 mb-1 overflow-hidden rounded-lg border border-slate-200 bg-white shadow-lg">
           <ul className="max-h-60 overflow-y-auto py-1" role="listbox" aria-label="Commands">
@@ -302,6 +395,25 @@ export function InputBox({
         </div>
       ) : null}
       <div className="mx-auto flex max-w-3xl items-end gap-2">
+        <input
+          ref={fileInputRef}
+          type="file"
+          accept="image/*"
+          multiple
+          className="hidden"
+          aria-label="Image files"
+          onChange={onFileChange}
+        />
+        <button
+          type="button"
+          onClick={() => fileInputRef.current?.click()}
+          disabled={disabled}
+          title="Attach images"
+          aria-label="Attach images"
+          className="rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm font-medium text-slate-700 shadow-sm hover:bg-slate-50 disabled:opacity-40"
+        >
+          Attach
+        </button>
         <div className="relative flex-1 overflow-hidden rounded-lg border border-slate-200 bg-white shadow-sm focus-within:border-indigo-300 focus-within:ring-2 focus-within:ring-indigo-100">
           {/* Highlight mirror: identical metrics to the textarea, sitting behind
               its transparent text so the recognised leading token reads as a
@@ -329,6 +441,7 @@ export function InputBox({
             ref={ref}
             value={text}
             onChange={(e) => onChange(e.target.value)}
+            onPaste={onPaste}
             onScroll={onScroll}
             onKeyDown={onKeyDown}
             rows={1}
@@ -373,7 +486,7 @@ export function InputBox({
           <button
             type="button"
             onClick={() => submit("send")}
-            disabled={disabled || !text.trim()}
+            disabled={disabled || (!text.trim() && attachments.length === 0)}
             className="rounded-lg bg-indigo-600 px-4 py-2 text-sm font-medium text-white shadow-sm hover:bg-indigo-500 disabled:opacity-40"
           >
             Send

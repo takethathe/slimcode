@@ -5,8 +5,9 @@
 //! layer of the four-layer resolution the CLI/TUI/GUI all read, so a GUI
 //! write would silently change the other frontends' behavior. Instead the
 //! GUI keeps its own `gui.toml` (`model` / `base_url` / `cache` and an
-//! optional `api_key`), read at startup as the highest-precedence SDK
-//! overrides. An `api_key` on disk is plaintext with 0600 permissions
+//! optional `api_key`, plus the session settings — system prompt, thinking,
+//! temperature and `[run_config]` guardrails), read at startup as the
+//! highest-precedence SDK overrides. An `api_key` on disk is plaintext with 0600 permissions
 //! (macOS Keychain is an explicit v2 enhancement); the file is always
 //! tightened to 0600 on save so a later save without a key cannot loosen it.
 
@@ -23,12 +24,36 @@ pub const SETTINGS_FILE: &str = "gui.toml";
 /// The GUI's own settings, as TOML in `gui.toml`. Every field is optional:
 /// absent fields fall through to the SDK's four-layer resolution
 /// (overrides > env > `config.toml` > defaults), exactly like the CLI/FFI.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+// `PartialEq` only: the optional `f32` temperature cannot implement `Eq`
+// (same precedent as `slimcode_ai::ProviderConfig`). `assert_eq!` in tests
+// keeps working; no production code needs `Eq`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct GuiSettings {
     pub model: Option<String>,
     pub base_url: Option<String>,
     pub cache: Option<bool>,
     pub api_key: Option<String>,
+    /// Host-owned base system prompt; `None` keeps the SDK default.
+    pub system_prompt: Option<String>,
+    /// Send only the base system prompt; `None` keeps the SDK default (false).
+    pub system_prompt_exact: Option<bool>,
+    /// Static thinking default: `None` is the tri-state "default", `Some(true)`
+    /// / `Some(false)` force it on / off.
+    pub thinking: Option<bool>,
+    /// Static sampling temperature. A non-finite value is rejected by
+    /// `create_agent_session`, not by a GUI-side validation layer.
+    pub temperature: Option<f32>,
+    /// Loop guardrails, mirroring the FFI options JSON's nested `run_config`.
+    pub run_config: Option<GuiRunConfig>,
+}
+
+/// Optional loop guardrails in `gui.toml`'s `[run_config]` table. Every field
+/// is optional: absent fields keep the SDK's `RunConfig::default()` values.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct GuiRunConfig {
+    pub parallel_tools: Option<bool>,
+    pub max_iterations: Option<usize>,
+    pub timeout_ms: Option<u64>,
 }
 
 impl GuiSettings {
@@ -121,10 +146,63 @@ mod tests {
             base_url: Some("https://example.invalid/v1".into()),
             cache: Some(false),
             api_key: Some("sk-secret".into()),
+            system_prompt: Some("You are a helpful assistant.\nSecond line.".into()),
+            system_prompt_exact: Some(true),
+            thinking: Some(false),
+            temperature: Some(0.42),
+            run_config: Some(GuiRunConfig {
+                parallel_tools: Some(false),
+                max_iterations: Some(7),
+                timeout_ms: Some(1500),
+            }),
         };
         settings.save(&home).expect("save");
         let loaded = GuiSettings::load(&home).expect("load");
         assert_eq!(loaded, settings);
+        let text = fs::read_to_string(GuiSettings::path(&home)).expect("gui.toml text");
+        assert!(text.contains("[run_config]"), "{text}");
+        assert!(text.contains("timeout_ms = 1500"), "{text}");
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn tri_state_thinking_round_trips_as_absent_true_and_false() {
+        for thinking in [None, Some(true), Some(false)] {
+            let home = temp_home(&format!("tri-state-{thinking:?}"));
+            let settings = GuiSettings {
+                thinking,
+                ..GuiSettings::default()
+            };
+            settings.save(&home).expect("save");
+            let text = fs::read_to_string(GuiSettings::path(&home)).expect("gui.toml text");
+            match thinking {
+                None => assert!(!text.contains("thinking"), "{text}"),
+                Some(value) => assert!(text.contains(&format!("thinking = {value}")), "{text}"),
+            }
+            assert_eq!(GuiSettings::load(&home).expect("load"), settings);
+            let _ = fs::remove_dir_all(&home);
+        }
+    }
+
+    #[test]
+    fn optional_session_fields_absent_stay_absent() {
+        let home = temp_home("optional-absent");
+        let settings = GuiSettings {
+            model: Some("m".into()),
+            ..GuiSettings::default()
+        };
+        settings.save(&home).expect("save");
+        let text = fs::read_to_string(GuiSettings::path(&home)).expect("gui.toml text");
+        for key in [
+            "system_prompt",
+            "system_prompt_exact",
+            "thinking",
+            "temperature",
+            "run_config",
+        ] {
+            assert!(!text.contains(key), "{key} leaked into gui.toml: {text}");
+        }
+        assert_eq!(GuiSettings::load(&home).expect("load"), settings);
         let _ = fs::remove_dir_all(&home);
     }
 
@@ -183,6 +261,15 @@ mod tests {
     fn overrides_carry_only_the_present_fields() {
         let settings = GuiSettings {
             model: Some("m".into()),
+            system_prompt: Some("host prompt".into()),
+            system_prompt_exact: Some(true),
+            thinking: Some(false),
+            temperature: Some(0.5),
+            run_config: Some(GuiRunConfig {
+                parallel_tools: Some(false),
+                max_iterations: Some(3),
+                timeout_ms: Some(100),
+            }),
             ..GuiSettings::default()
         };
         let overrides = settings.overrides();
@@ -200,6 +287,15 @@ mod tests {
         fs::write(&config_path, "[ai]\nmodel = \"cli-model\"\n").expect("seed config.toml");
         let settings = GuiSettings {
             model: Some("gui-model".into()),
+            system_prompt: Some("gui system".into()),
+            system_prompt_exact: Some(true),
+            thinking: Some(false),
+            temperature: Some(0.25),
+            run_config: Some(GuiRunConfig {
+                parallel_tools: Some(false),
+                max_iterations: Some(2),
+                timeout_ms: Some(500),
+            }),
             ..GuiSettings::default()
         };
         settings.save(&home).expect("save");

@@ -10,11 +10,14 @@ import {
 import { addUsage, EMPTY_USAGE } from "./usage";
 import { EMPTY_PENDING, restoreDraft } from "./queue";
 import type {
+  Attachment,
   CompletionItem,
   ContextInfo,
   GuiQueueEvent,
   GuiSettings,
   GuiWireEvent,
+  NewAttachment,
+  Part,
   PendingMessages,
   SessionInfo,
   TodoProjection,
@@ -68,6 +71,11 @@ export default function App() {
   // (withdraw, stop) can refill it with text that was queued and never
   // delivered (ADR-0033 D5), and so a rejected submit keeps it.
   const [draft, setDraft] = useState("");
+  // Images queued for the next send (ticket 06, ADR-0037 D5). The composer
+  // encodes each blob to a data: URL and hands it here; App owns the list so a
+  // send can assemble parts and clear the previews only once the host accepts.
+  const [attachments, setAttachments] = useState<Attachment[]>([]);
+  const attachmentSeq = useRef(0);
   // Text queued through `steer` / `follow_up` and not yet delivered: the host
   // owns the list (no SDK peek API) and publishes the whole of it on the queue
   // channel.
@@ -355,6 +363,15 @@ export default function App() {
     })();
   }, [refreshSnapshot, refreshSessions]);
 
+  const addAttachment = useCallback((item: NewAttachment) => {
+    const id = `att-${++attachmentSeq.current}`;
+    setAttachments((prev) => [...prev, { id, ...item }]);
+  }, []);
+
+  const removeAttachment = useCallback((id: string) => {
+    setAttachments((prev) => prev.filter((a) => a.id !== id));
+  }, []);
+
   // Submit routing (ADR-0033 D3, ticket 05): without a turn this starts one;
   // with a turn running the same keystroke becomes a **steering message**
   // instead of the single-flight rejection `prompt` would return.
@@ -366,10 +383,20 @@ export default function App() {
     }
     setRunning(true);
     try {
-      await api.prompt(text, queueEvent);
+      // Text first (the host applies /skill:name preprocessing to that part),
+      // then images in attachment order. An image-only send carries no text
+      // part at all; a rejected submit keeps both buffer and previews (ADR-0037
+      // D5, ticket 06).
+      const parts: Part[] = [];
+      if (text) parts.push({ type: "text", text });
+      for (const a of attachments) {
+        parts.push({ type: "image", data_url: a.dataUrl });
+      }
+      await api.chat(parts, queueEvent);
       // Accepted: the composer clears only now, so a rejected submit keeps the
-      // text where the user can fix or retry it.
+      // text and the previews where the user can fix or retry them.
       setDraft("");
+      setAttachments([]);
     } catch (e) {
       setRunning(false);
       setError(errorMessage(e));
@@ -616,6 +643,9 @@ export default function App() {
           onUsage={() => void showUsage()}
           onExit={exit}
           onHelp={() => void showHelp()}
+          attachments={attachments}
+          onAddAttachment={addAttachment}
+          onRemoveAttachment={removeAttachment}
         />
       </main>
       {helpOpen ? <HelpModal items={helpItems} onClose={() => setHelpOpen(false)} /> : null}
