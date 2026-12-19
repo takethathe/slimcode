@@ -105,6 +105,47 @@ pub type AfterIterationHook =
 /// threads (including the async facade's dedicated kernel thread).
 pub type ProviderPolicy = dyn Fn(usize) -> ProviderSettingsPatch + Send + Sync;
 
+/// What an after-turn hook sees at the run-end boundary: the final stop
+/// reason, the completed iteration count and a read-only history snapshot.
+/// The SDK rebuilds session state from kernel-emitted message events, so no
+/// mutable history is exposed here — a rewrite would never reach the session.
+pub struct AfterTurnCtx {
+    /// Why the run stopped (Completed, Cancelled, Abort, MaxIterations, Timeout).
+    pub stop_reason: StopReason,
+    /// Loop iterations completed in the run.
+    pub iterations: usize,
+    messages: Vec<AgentMessage>,
+}
+
+impl AfterTurnCtx {
+    /// The final history at the run-end boundary, as a read-only snapshot.
+    pub fn messages(&self) -> &[AgentMessage] {
+        &self.messages
+    }
+}
+
+/// The host callback fixed at session creation by
+/// [`AgentSessionOptions::with_after_turn`]. It runs once at the kernel's
+/// `after_turn` boundary on every stop path except a provider error, before
+/// the terminal `TurnFinished` event and before SDK turn-end compaction. An
+/// `Err` fails the whole turn. `Fn + Send + Sync + 'static` keeps an
+/// [`AgentSession`] movable across threads.
+pub type AfterTurnCallback = dyn Fn(&AfterTurnCtx) -> Result<(), String> + Send + Sync;
+
+/// Adapt one SDK after-turn callback to the kernel's re-exported `AfterTurn`
+/// phase. The context is a snapshot: the callback cannot mutate `RunState`,
+/// and an `Err` propagates through the kernel's `?` so no `Stop` event is sent.
+fn after_turn_adapter(hook: Arc<AfterTurnCallback>) -> AfterTurn<'static> {
+    AfterTurn(Box::new(move |_spec, state, stop| {
+        let ctx = AfterTurnCtx {
+            stop_reason: stop.clone(),
+            iterations: state.iterations,
+            messages: state.messages.clone(),
+        };
+        hook(&ctx)
+    }))
+}
+
 /// Adapt one SDK provider policy to the kernel's `pre_chat` phase. The kernel
 /// clears the transient per-request patch at the top of every loop pass before
 /// running `pre_chat`, so installing the patch here naturally scopes it to the
@@ -374,6 +415,15 @@ pub struct AgentSessionOptions {
     /// override and then the static option / base config. Creation time only:
     /// it is **not persisted**, so a resumed session supplies its policy again.
     pub provider_policy: Option<Arc<ProviderPolicy>>,
+    /// Single after-turn hook, fixed at session creation. It runs once at the
+    /// kernel's `after_turn` boundary on every stop path except a provider
+    /// error, with a read-only final history and stop reason. Creation time
+    /// only: it is **not persisted**, so a resumed session supplies it again.
+    pub after_turn: Option<Arc<AfterTurnCallback>>,
+    /// The loop's runtime guardrails, fixed at session creation. Defaults to
+    /// an uncapped run; creation time only, never persisted, so a resumed
+    /// session supplies the config again. Provider settings never belong here.
+    pub run_config: RunConfig,
 }
 
 impl AgentSessionOptions {
@@ -399,6 +449,8 @@ impl AgentSessionOptions {
             temperature: None,
             after_iteration: None,
             provider_policy: None,
+            after_turn: None,
+            run_config: RunConfig::default(),
         }
     }
 
@@ -533,6 +585,24 @@ impl AgentSessionOptions {
         self.provider_policy = Some(policy);
         self
     }
+
+    /// Register the single after-turn hook for this session (creation-time
+    /// configuration, not persisted — re-supply on resume). It sees the final
+    /// stop reason, iteration count and a read-only history snapshot at the
+    /// kernel's run-end boundary, before `TurnFinished` and before turn-end
+    /// compaction. An `Err` fails the turn. Unset keeps the loop byte-identical.
+    pub fn with_after_turn(mut self, hook: Arc<AfterTurnCallback>) -> Self {
+        self.after_turn = Some(hook);
+        self
+    }
+
+    /// Set the loop's runtime guardrails (creation-time configuration, not
+    /// persisted — re-supply on resume). Unset fields keep the uncapped code
+    /// default. Provider settings stay in `ProviderConfig` (ADR-0016).
+    pub fn with_run_config(mut self, run_config: RunConfig) -> Self {
+        self.run_config = run_config;
+        self
+    }
 }
 
 /// The per-session state behind the mutex, mirroring the TUI's take/put
@@ -629,6 +699,12 @@ pub struct AgentSession {
     /// patch is installed as a transient `RunState` overlay by a `pre_chat`
     /// adapter, so it is never persisted across turns or requests.
     provider_policy: Option<Arc<ProviderPolicy>>,
+    /// The host's after-turn hook, fixed at creation for the same reason and
+    /// adapted into the kernel's re-exported `AfterTurn` phase.
+    after_turn: Option<Arc<AfterTurnCallback>>,
+    /// Runtime guardrails for every turn, fixed at creation and never persisted.
+    /// Substituted for the old hardcoded `RunConfig::default()` at turn assembly.
+    run_config: RunConfig,
 }
 
 /// Create an [`AgentSession`], assembling the services exactly like the CLI
@@ -819,6 +895,8 @@ pub fn create_agent_session(options: AgentSessionOptions) -> Result<AgentSession
             .unwrap_or_else(|| Arc::new(preset::compaction_turn_end)),
         after_iteration: options.after_iteration,
         provider_policy: options.provider_policy,
+        after_turn: options.after_turn,
+        run_config: options.run_config,
     })
 }
 
@@ -1059,7 +1137,7 @@ impl AgentSession {
             let _ = store.append_title(&session, title);
         }
 
-        let cfg = RunConfig::default();
+        let cfg = self.run_config.clone();
         let mut appended = 0usize;
         // A turn that dies before producing anything must still close an
         // existing log on an assistant boundary; a turn with no log yet
@@ -1123,6 +1201,12 @@ impl AgentSession {
                 phases
                     .post_iteration
                     .push(after_iteration_adapter(Arc::clone(hook)));
+            }
+            // The host's after-turn hook rides the kernel's existing run-end
+            // phase, after any preset hook. The adapter hands it a read-only
+            // snapshot; an Err propagates before the terminal Stop event.
+            if let Some(hook) = &self.after_turn {
+                phases.after_turn.push(after_turn_adapter(Arc::clone(hook)));
             }
             // The loop-only config carries the static thinking / temperature
             // defaults; turn-end compaction still uses `self.config`, so its

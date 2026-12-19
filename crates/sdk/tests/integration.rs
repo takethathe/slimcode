@@ -18,6 +18,12 @@ mod common;
 #[path = "after_iteration_hook.rs"]
 mod after_iteration_hook;
 
+#[path = "after_turn_hook.rs"]
+mod after_turn_hook;
+
+#[path = "run_config_option.rs"]
+mod run_config_option;
+
 #[path = "async_facade.rs"]
 mod async_facade;
 

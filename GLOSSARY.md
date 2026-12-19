@@ -533,6 +533,14 @@ settings for later requests. It is a narrowed view of a **Phase hook**: user mes
 through the kernel's staged path, never by rewriting existing history.
 _Avoid_: post-tool hook, message rewrite hook
 
+**After-turn hook**:
+A host hook that runs once at the run-end boundary of a **Phase hook** pipeline — on a clean stop, a
+cancel, an abort, or a **Guardrail** stop, but never on a provider error. It sees the final stop
+reason, iteration count and a read-only history snapshot, and cannot veto the stop or rewrite the
+history. At the SDK level it runs before the terminal **SdkEvent** and before turn-end compaction;
+consolidation that needs the provider belongs to the turn-end component instead.
+_Avoid_: turn-end hook, turn finalizer
+
 **provider-owned concern**:
 A setting or wire behavior whose implementation differs from provider to provider — told apart by "would this behave differently if I swapped the provider?". Cache-mark syntax and placement are the canonical example; `RunConfig` (runtime behavior like `parallel_tools`) and `app`/`cli` composition are the other two buckets (ADR-0016).
 _Avoid_: provider setting, LLM config

@@ -348,6 +348,24 @@ system prompt 一样重新提供；未设置时循环逐字节保持旧行为。
   `ProviderSettingsPatch` 等构造与 hook 类型，外部宿主只依赖 `slimcode-sdk` 就能直接搭 Engine；
   `slimcode-app` 仍是实现归属。同步 `prompt` 与 `prompt_async` 走同一组选项，行为一致。
 
+### crates/sdk 会话级收尾钩子与护栏配置（ADR-0036）
+
+`AgentSessionOptions` 再增两个**创建时配置、不持久化**的 builder（续会时宿主重新提供；未设置时逐字节保持旧行为）：
+
+- `with_after_turn(Arc<AfterTurnCallback>)`：`AfterTurnCallback`（别名
+  `dyn Fn(&AfterTurnCtx) -> Result<(), String> + Send + Sync`）在内核既有 `after_turn` 相位运行一次，覆盖 Completed /
+  Cancelled / Abort / MaxIterations / Timeout，provider 报错路径不运行；位置在 `TurnFinished`、
+  compaction 与日志收口之前。`AfterTurnCtx` 只读暴露 `stop_reason` / `iterations` / `messages()`，
+  没有改写历史的入口（SDK 的会话历史来自内核发出的消息事件）；hook 返回 `Err` 经 adapter 的 `?`
+  传播，整轮失败、不发 `TurnFinished`、不 compact。需要 provider 的收尾仍走 `with_turn_end`。
+- `with_run_config(RunConfig)`：一次性暴露 `parallel_tools` / `max_iterations` / `timeout`，替换回合装配处
+  原先硬编码的 `RunConfig::default()`；默认不设上限，边界值原样透传（`Some(0)` 在首个请求前停下），
+  provider 设置不进 `RunConfig`（ADR-0016）。
+
+内核重导出的 `AfterTurn` / `AfterTurnHook` 保持原样供 Engine 宿主使用；SDK 的 callback 另立满足
+`Send + Sync + 'static` 的类型（否则 `prompt_async` 无法把 `Arc<Self>` 移进线程），由 adapter 包装成
+重导出的 `AfterTurn<'static>`。FFI / CLI / GUI 面不变。
+
 ### crates/commands 命令注册表（`slimcode-commands`）
 
 前端无关的 `/` 命令定义与预测逻辑（纯数据 + 纯函数，无 I/O、无依赖）：
