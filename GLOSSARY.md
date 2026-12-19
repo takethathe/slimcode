@@ -22,6 +22,12 @@ enters **Message history** exactly like a **Prompt**, and it is where a **Steeri
 outlived its turn waits.
 _Avoid_: queued prompt, next-turn prompt, follow-up prompt
 
+**Iteration**:
+One loop pass: a provider request plus the Tool batch its response calls for, numbered 1-based
+within a turn. A **Follow-up message** continuation adds iterations to the same turn, so an
+iteration is neither a whole turn nor one Tool batch.
+_Avoid_: turn, tool batch, provider request
+
 **Command**:
 A `/xxx` control instruction in an interactive frontend (currently the TUI), e.g. `/session`; distinct from a Prompt.
 _Avoid_: slash-command
@@ -160,7 +166,9 @@ A cross-cutting seam at one of the loop's boundaries where a host registers beha
 run's mutable state and may rewrite the message list about to enter history, veto or skip a tool call,
 stage a user message, or abort the run. The boundaries are the eight turn phases (pre-turn, pre-chat,
 after-chat, pre-tool, after-tool, post-iteration, before-stop, after-turn); multiple hooks attach to
-one phase and run in order. `before_stop` is the would-stop boundary — it runs once per would-stop
+one phase and run in order. Here, "after tool call" means the `post_iteration` boundary — after the
+whole Tool batch has landed — not `after_tool` (per result in completion order, which cannot control
+the loop). `before_stop` is the would-stop boundary — it runs once per would-stop
 boundary, where the model returned a final answer and the loop would otherwise end, and the run
 continues only if the phase staged a user message. Staged text is the kernel's to flush: a hook
 never pushes user messages into history itself, and a phase's abort never discards what it staged.
@@ -485,8 +493,37 @@ The resolved, non-secret application settings (model, base URL, cache flag) prod
 _Avoid_: settings file, options
 
 **ProviderConfig**:
-The provider-owned settings carried across the `Provider::chat` seam (api key, base URL, model, explicit-cache flag), owned by `slimcode-ai`. Deliberately provider-agnostic in name so `app`/`cli` never name a concrete provider; the provider instance itself is stateless and reads every setting from this argument (ADR-0016).
+The provider-owned settings carried across the `Provider::chat` seam (api key, base URL, model,
+explicit-cache flag, thinking flag, and an optional sampling temperature), owned by `slimcode-ai`.
+Thinking is on by default and its wire field is omitted while on; temperature defaults to unset and
+is omitted from the wire until set. Deliberately provider-agnostic in name so `app`/`cli` never name
+a concrete provider; the provider instance itself is stateless and reads every setting from this
+argument (ADR-0016). A per-request **Provider settings patch** may layer over it without changing
+the base configuration.
 _Avoid_: BailianConfig, endpoint settings, LLM options
+
+**Provider settings patch**:
+A partial set of provider-owned settings for one provider request: currently thinking and
+temperature. Each field either states a value or stays unset to inherit the layer below; a
+**Provider policy**'s patch is authoritative for its request, then a hook's sticky override, then
+the static/base configuration. It is not a new provider configuration and never rewrites the base.
+_Avoid_: provider config patch, provider override (bare)
+
+**Provider policy**:
+A per-iteration host callback evaluated before every provider request, including the first request
+of a turn and iterations added by a **Follow-up message**. It receives the upcoming 1-based
+**Iteration** number and returns a **Provider settings patch**; the fields it states win for that
+request, while fields it leaves unset fall back to the **After-iteration hook** override and then
+the static/base layer. A decision does not leak into a later request.
+_Avoid_: provider hook, model-policy callback
+
+**After-iteration hook**:
+A host hook at the end of a tool-call **Iteration**, after the whole Tool batch has entered Message
+history and before the next provider request (the `post_iteration` boundary, not `after_tool`). It
+may continue or stop the run, append user messages for the next iteration, and adjust provider
+settings for later requests. It is a narrowed view of a **Phase hook**: user messages are appended
+through the kernel's staged path, never by rewriting existing history.
+_Avoid_: post-tool hook, message rewrite hook
 
 **provider-owned concern**:
 A setting or wire behavior whose implementation differs from provider to provider — told apart by "would this behave differently if I swapped the provider?". Cache-mark syntax and placement are the canonical example; `RunConfig` (runtime behavior like `parallel_tools`) and `app`/`cli` composition are the other two buckets (ADR-0016).

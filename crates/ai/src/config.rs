@@ -1,7 +1,8 @@
 //! Provider configuration, owned by `slimcode-ai`.
 //!
-//! `ProviderConfig` is pure provider data: api key, base URL, model and the
-//! explicit-cache flag. The name is deliberately provider-agnostic: the app /
+//! `ProviderConfig` is pure provider data: api key, base URL, model, the
+//! explicit-cache flag and sampling settings (thinking flag, optional
+//! temperature). The name is deliberately provider-agnostic: the app /
 //! CLI layers must not know which concrete provider they talk to (ADR-0016),
 //! and the same config shape rides the `Provider::chat` seam. The endpoint
 //! defaults (`DEFAULT_BASE_URL` / `DEFAULT_MODEL`) are owned here, next to the
@@ -18,7 +19,9 @@ pub const DEFAULT_MODEL: &str = "qwen-plus";
 /// Resolved provider configuration (ADR-0016: the provider-owned settings a
 /// runner hands across the `chat` seam — the provider instance itself stays
 /// stateless).
-#[derive(Clone, Debug, PartialEq, Eq)]
+// `PartialEq` only: the optional `f32` temperature cannot implement `Eq`.
+// `assert_eq!` in tests keeps working; no production code needs `Eq`.
+#[derive(Clone, Debug, PartialEq)]
 pub struct ProviderConfig {
     pub api_key: String,
     pub base_url: String,
@@ -41,13 +44,21 @@ pub struct ProviderConfig {
     /// [`ProviderConfig::with_thinking`]: thinking tokens would be spent on
     /// reasoning nobody reads and would compete with the response cap.
     pub enable_thinking: bool,
+    /// Optional sampling temperature for this request (the wire
+    /// `temperature`). `None` omits the field entirely, so ordinary turns keep
+    /// their byte shape. The provider owns the valid range and serialization;
+    /// this crate only carries the value verbatim, with no clamp and no
+    /// finiteness check (the SDK boundary and the kernel backstop reject
+    /// non-finite values before they reach a wire).
+    pub temperature: Option<f32>,
 }
 
 impl ProviderConfig {
     /// Construct explicitly (used by callers with their own config / tests).
-    /// Cache and thinking are on by default, no response cap is set — call
-    /// [`ProviderConfig::with_cache`] / [`ProviderConfig::with_max_tokens`] /
-    /// [`ProviderConfig::with_thinking`] to override.
+    /// Cache and thinking are on by default, no response cap or temperature is
+    /// set — call [`ProviderConfig::with_cache`] /
+    /// [`ProviderConfig::with_max_tokens`] / [`ProviderConfig::with_thinking`]
+    /// / [`ProviderConfig::with_temperature`] to override.
     pub fn new(
         api_key: impl Into<String>,
         base_url: impl Into<String>,
@@ -60,6 +71,7 @@ impl ProviderConfig {
             cache: true,
             max_tokens: None,
             enable_thinking: true,
+            temperature: None,
         }
     }
 
@@ -79,6 +91,14 @@ impl ProviderConfig {
     /// Builder-style setter for the thinking flag (the wire `enable_thinking`).
     pub fn with_thinking(mut self, thinking: bool) -> Self {
         self.enable_thinking = thinking;
+        self
+    }
+
+    /// Builder-style setter for the sampling temperature (the wire
+    /// `temperature`). The value is carried verbatim; the provider owns the
+    /// valid range, so no clamping happens here.
+    pub fn with_temperature(mut self, temperature: f32) -> Self {
+        self.temperature = Some(temperature);
         self
     }
 
@@ -137,5 +157,16 @@ mod tests {
         assert!(cfg.enable_thinking);
         assert!(!cfg.clone().with_thinking(false).enable_thinking);
         assert!(cfg.with_thinking(true).enable_thinking);
+    }
+
+    #[test]
+    fn temperature_defaults_to_unset_and_is_settable() {
+        // Temperature is provider-owned: the config only carries it verbatim,
+        // with no range clamp and no finiteness check (those belong to the
+        // kernel backstop and the SDK boundary).
+        let cfg = ProviderConfig::new("k", "https://x.example.com/v1", "m");
+        assert_eq!(cfg.temperature, None);
+        assert_eq!(cfg.clone().with_temperature(0.3).temperature, Some(0.3));
+        assert_eq!(cfg.with_temperature(-5.0).temperature, Some(-5.0));
     }
 }

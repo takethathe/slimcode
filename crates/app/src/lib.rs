@@ -54,10 +54,10 @@ pub use slimcode_core::agent::ToolSpec;
 pub use slimcode_core::agent::{
     AbortReason, AfterChat, AfterChatHook, AfterTool, AfterToolHook, AfterTurn, AfterTurnHook,
     BeforeStop, CancelToken, Delta, Extensions, FinishReason, GateHook, HookAction, PhaseHooks,
-    PostIteration, PreChat, PreTool, PreToolHook, PreTurn, Provider, ProviderConfig, RunConfig,
-    RunSpec, RunState, SpanRecorder, StopReason, TokenUsage, Tool, ToolDecision, ToolHookAction,
-    Tracer, USER_MESSAGE_QUEUE_CAPACITY, UserMessageQueue, drain_user_messages_before_stop,
-    drain_user_messages_pre_chat,
+    PostIteration, PreChat, PreTool, PreToolHook, PreTurn, Provider, ProviderConfig,
+    ProviderSettingsPatch, RunConfig, RunSpec, RunState, SpanRecorder, StopReason, TokenUsage,
+    Tool, ToolDecision, ToolHookAction, Tracer, USER_MESSAGE_QUEUE_CAPACITY, UserMessageQueue,
+    drain_user_messages_before_stop, drain_user_messages_pre_chat, ensure_finite_temperature,
 };
 pub use slimcode_core::session::{AgentMessage, Message, MessageStopReason, Role, Session};
 

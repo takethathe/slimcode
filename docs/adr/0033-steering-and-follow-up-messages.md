@@ -1,5 +1,10 @@
 # Steering and follow-up messages ride one staged-user-message path through an eighth phase
 
+> **Revised by [ADR-0034](./0034-per-iteration-provider-settings-and-after-iteration-hook.md):**
+> the SDK's `Preset::Custom` bundle gains a `pre_chat` provider-policy adapter and a
+> `post_iteration` after-iteration hook adapter; `before_stop` and the staged-message path stay
+> unchanged.
+
 A **Session** is single-flight: while a turn runs, a second `prompt` is rejected. A host that wants
 to redirect the agent mid-turn therefore has nowhere to put the text. The previous slice added
 `AgentSession::inject`, but it drained straight into `RunState.messages`: the injected user message

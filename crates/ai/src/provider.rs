@@ -165,6 +165,10 @@ impl Provider for BailianProvider {
             // Likewise the thinking flag: only a request that opts out sends
             // `enable_thinking: false`.
             enable_thinking: config.enable_thinking,
+            // Sampling temperature is provider-owned (ADR-0016): pass the
+            // config value through verbatim, with no clamp or defaulting here.
+            // `None` keeps the field off the wire.
+            temperature: config.temperature,
             stream: true,
             stream_options: wire::WireStreamOptions {
                 include_usage: true,
@@ -418,6 +422,114 @@ mod tests {
             sock.flush().unwrap();
         });
         base
+    }
+
+    /// A one-shot SSE server that hands the captured request body back over a
+    /// channel and answers with `[DONE]`, so a test can assert the exact JSON
+    /// the provider posted (the wire seam, without a real endpoint).
+    fn spawn_capturing_sse_server() -> (String, std::sync::mpsc::Receiver<Vec<u8>>) {
+        use std::io::{Read as _, Write as _};
+        use std::net::TcpListener;
+        use std::sync::mpsc;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 4096];
+            let header_end = loop {
+                let n = sock.read(&mut chunk).unwrap();
+                if n == 0 {
+                    break buf.len();
+                }
+                buf.extend_from_slice(&chunk[..n]);
+                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break pos + 4;
+                }
+            };
+            let head = String::from_utf8_lossy(&buf[..header_end]);
+            let content_len: usize = head
+                .lines()
+                .find_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    if name.eq_ignore_ascii_case("content-length") {
+                        value.trim().parse().ok()
+                    } else {
+                        None
+                    }
+                })
+                .unwrap_or(0);
+            while buf.len() < header_end + content_len {
+                let n = sock.read(&mut chunk).unwrap();
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&chunk[..n]);
+            }
+            let end = (header_end + content_len).min(buf.len());
+            tx.send(buf[header_end..end].to_vec()).unwrap();
+            let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\
+                        Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+            sock.write_all(head.as_bytes()).unwrap();
+            let done = b"data: [DONE]\n\n";
+            sock.write_all(format!("{:x}\r\n", done.len()).as_bytes())
+                .unwrap();
+            sock.write_all(done).unwrap();
+            sock.write_all(b"\r\n0\r\n\r\n").unwrap();
+            sock.flush().unwrap();
+        });
+        (base, rx)
+    }
+
+    #[test]
+    fn chat_posts_temperature_verbatim_and_omits_it_when_unset() {
+        // The provider passes `config.temperature` straight onto the wire: a
+        // value outside any SDK "sane" range still arrives unchanged (the
+        // provider owns the range), and an unset one leaves the field off.
+        let (base, rx) = spawn_capturing_sse_server();
+        let config = ProviderConfig::new("test-key", base, "test-model").with_temperature(-1.25);
+        BailianProvider::new()
+            .unwrap()
+            .chat(
+                &[Message::text(Role::User, "hi")],
+                &[],
+                &config,
+                &CancelToken::new(),
+                &mut |_| Ok(()),
+            )
+            .expect("chat succeeds");
+        let body = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(
+            json.get("temperature"),
+            Some(&serde_json::json!(-1.25)),
+            "the provider must carry the value verbatim, with no clamp"
+        );
+
+        let (base, rx) = spawn_capturing_sse_server();
+        let config = ProviderConfig::new("test-key", base, "test-model");
+        BailianProvider::new()
+            .unwrap()
+            .chat(
+                &[Message::text(Role::User, "hi")],
+                &[],
+                &config,
+                &CancelToken::new(),
+                &mut |_| Ok(()),
+            )
+            .expect("chat succeeds");
+        let body = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert!(
+            json.get("temperature").is_none(),
+            "an unset temperature must stay off the wire"
+        );
+        assert!(
+            json.get("enable_thinking").is_none(),
+            "thinking on must still omit the flag"
+        );
     }
 
     /// One text-content chunk, in the live wire shape.

@@ -1,5 +1,9 @@
 # A portable Engine: a seven-phase hook pipeline over the sync loop, with an async facade
 
+> **Revised by [ADR-0034](./0034-per-iteration-provider-settings-and-after-iteration-hook.md):**
+> the mutable `RunState` seam gains sticky and per-request provider-settings overlays; the phase set
+> and loop skeleton stay unchanged.
+
 > **Revised by [ADR-0033](./0033-steering-and-follow-up-messages.md):** the phase bundle gains an
 > eighth `before_stop` phase, and `AgentSession` now assembles the code preset plus its own hooks as
 > a `Preset::Custom` rather than `Preset::Code`.

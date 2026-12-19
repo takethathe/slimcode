@@ -15,6 +15,9 @@
 #[path = "common/mod.rs"]
 mod common;
 
+#[path = "after_iteration_hook.rs"]
+mod after_iteration_hook;
+
 #[path = "async_facade.rs"]
 mod async_facade;
 
@@ -23,6 +26,9 @@ mod auto_compaction;
 
 #[path = "cancellable_default_tools.rs"]
 mod cancellable_default_tools;
+
+#[path = "engine_seam.rs"]
+mod engine_seam;
 
 #[path = "equivalence_baseline.rs"]
 mod equivalence_baseline;
@@ -41,6 +47,12 @@ mod in_memory_session;
 
 #[path = "pending_lifecycle.rs"]
 mod pending_lifecycle;
+
+#[path = "provider_policy.rs"]
+mod provider_policy;
+
+#[path = "provider_settings.rs"]
+mod provider_settings;
 
 #[path = "persistent_session.rs"]
 mod persistent_session;

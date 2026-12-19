@@ -165,7 +165,9 @@ impl Recorder {
 /// returns the next delta batch; `fails_on` makes one call error, `cancels_on`
 /// cancels the shared token on a 1-based call, and `with_per_call` makes every
 /// successful call report a fixed usage. `records_into` captures the message
-/// list every call was handed, for history-continuity assertions.
+/// list every call was handed, for history-continuity assertions;
+/// `records_config_into` captures the `ProviderConfig` every call was handed,
+/// for provider-settings assertions.
 pub struct FakeProvider {
     script: Vec<Vec<Delta>>,
     calls: usize,
@@ -173,6 +175,7 @@ pub struct FakeProvider {
     cancel_on_call: Option<usize>,
     per_call: TokenUsage,
     seen: Option<Arc<Mutex<Vec<Vec<Message>>>>>,
+    seen_configs: Option<Arc<Mutex<Vec<ProviderConfig>>>>,
 }
 
 impl FakeProvider {
@@ -184,6 +187,7 @@ impl FakeProvider {
             cancel_on_call: None,
             per_call: TokenUsage::default(),
             seen: None,
+            seen_configs: None,
         }
     }
     pub fn with_per_call(mut self, usage: TokenUsage) -> Self {
@@ -202,6 +206,10 @@ impl FakeProvider {
         self.seen = Some(seen);
         self
     }
+    pub fn records_config_into(mut self, seen: Arc<Mutex<Vec<ProviderConfig>>>) -> Self {
+        self.seen_configs = Some(seen);
+        self
+    }
 }
 
 impl Provider for FakeProvider {
@@ -209,7 +217,7 @@ impl Provider for FakeProvider {
         &mut self,
         messages: &[Message],
         _tools: &[ToolSpec],
-        _config: &ProviderConfig,
+        config: &ProviderConfig,
         cancel: &CancelToken,
         on_delta: &mut dyn FnMut(Delta) -> Result<(), String>,
     ) -> Result<Option<TokenUsage>, String> {
@@ -221,6 +229,9 @@ impl Provider for FakeProvider {
         }
         if let Some(seen) = &self.seen {
             seen.lock().expect("seen lock").push(messages.to_vec());
+        }
+        if let Some(seen) = &self.seen_configs {
+            seen.lock().expect("seen configs lock").push(config.clone());
         }
         let batch = self.script.get(self.calls).cloned().unwrap_or_default();
         self.calls += 1;

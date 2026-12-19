@@ -97,8 +97,11 @@ cargo workspace，八个 crate，唯一二进制 `slimcode`：
     `*_tokens_details` 等未知字段：直接忽略；
 - **tool_call 拼接**：首片段带 `id`/`name`（`arguments: ""`）→ `ToolCallStart`，续传只有 `index`+`arguments` → `ToolCallArgs`，按 index 拼接；
 - **配置**：`ProviderConfig` 为纯 provider 数据（api key / base URL / model / cache / 可选
-  `max_tokens`，保留 `chat_completions_url()`）。`max_tokens` 默认 `None`（wire 上省略该字段，
-  普通请求字节不变）；仅压缩摘要请求用 `with_max_tokens(2048)` 设一个保守上限。端点默认值（`DEFAULT_BASE_URL` / `DEFAULT_MODEL`）由本 crate 拥有，
+  `max_tokens` / `enable_thinking` / 可选 `temperature`，保留 `chat_completions_url()`）。
+  `max_tokens` 默认 `None`（wire 上省略该字段，普通请求字节不变）；仅压缩摘要请求用
+  `with_max_tokens(2048)` 设一个保守上限。thinking 默认开、wire 上省略 `enable_thinking`；
+  `temperature` 默认 `None`、wire 上省略该字段，端点只在 `Some` 时收到一个 JSON 数字，范围的
+  合法性归 provider（ADR-0016 / ADR-0034）。端点默认值（`DEFAULT_BASE_URL` / `DEFAULT_MODEL`）由本 crate 拥有，
   与 provider 放在一起；四层优先级解析与 env 变量名的唯一 owner 是 `slimcode-app::config`
   （frontend overrides > env > `config.toml` > 默认值），它 re-export 这两个默认值再产出
   `ProviderConfig`；ai 不提供 `from_env`、不读 env/文件，因此本 crate 无任何 slimcode 依赖
@@ -211,7 +214,8 @@ provider config seam 见 ADR-0016，扩展 seam 见下文「可移植 Engine 与
 - **八阶段管线**（core `agent::PhaseHooks`）：`pre_turn / pre_chat / after_chat / pre_tool /
   after_tool / post_iteration / before_stop / after_turn`，穿过一份不可变 `RunSpec`（tools /
   `RunConfig` / `ProviderConfig` / cancel / system）与一份可变 `RunState`（`messages` / `turn` /
-  `iterations` / `initial_message_count` / 类型化 `Extensions`）。流程控制：`pre_turn` /
+  `iterations` / `initial_message_count` / 类型化 `Extensions` / provider 设置覆盖的两层 patch）。
+  流程控制：`pre_turn` /
   `pre_chat` / `before_stop` / `post_iteration` 回 `HookAction`（Continue / Abort{reason}），
   `pre_tool` 每调用回 `ToolHookAction`（Execute / Skip{result} / Abort{reason}），`after_tool`、
   `after_turn` 回 `Result<()>`（只改写、不否决）。`before_stop` 只在模型返回 `Stop`、循环本将结束时
@@ -224,6 +228,20 @@ provider config seam 见 ADR-0016，扩展 seam 见下文「可移植 Engine 与
   `stage_user_message` 暂存；内核在相位 hooks 跑完后按暂存顺序 flush——push 进 **Message history**，
   同时发 `AgentEvent::Message`（usage 为 `None`）——于是 staged 消息与自然产生的消息走同一条 sink 进
   `session.messages`、JSONL **Session log** 与 `SdkEvent::Message`，宿主、模型与日志三者一致。
+- **逐迭代 provider 设置**（core `ProviderSettingsPatch`，ADR-0034）：公开的部分覆盖类型只有
+  `thinking: Option<bool>` / `temperature: Option<f32>`，`None` 表示继承下层；`RunSpec.provider_config`
+  仍是只读 base。`RunState` 暴露 sticky 的 `set_thinking` / `reset_thinking` /
+  `set_temperature -> Result<(), String>`（拒绝 NaN、±inf）/ `reset_temperature`，以及瞬时的
+  `set_request_patch` / `clear_request_patch`；前者跨迭代保留到下次改动或重置，后者由内核在每轮
+  `pre_chat` 前清空，供逐请求 policy 使用而不泄露到下一轮。内核每次 `provider.chat` 前按
+  **base < hook sticky < policy 瞬时**（逐字段）合成生效配置；两层皆空时直接透传 base 引用，
+  等价基线逐字节不变。temperature 只校验有限性（setter、policy adapter、内核最后兜底），合法范围
+  归 provider（ADR-0016）；非有限值在请求前返回 `Err`，不发非法 wire。
+- **`post_iteration` 的新用途**（ADR-0034）：SDK 的 after-iteration hook 挂在这个既有边界上——
+  Tool batch 已落库、下一轮 provider 请求未发出（包括整批被 `pre_tool` skip 的情形）；不在
+  `before_stop` 的 would-stop 最终回答、取消、`pre_tool` abort 或 provider 报错时运行，也没新增
+  相位。`Stop` 复用 `HookAction::Abort`，先 flush 追加消息再以 `Completed` 结束；`Err` 走 provider
+  错误路径，本相位累积的追加与配置变更都丢弃。**没有**新 `StopReason` / `SdkEvent` 变体。
 - **公开构造面**（app `engine::Engine`）：一次 build 选一个 `Preset`（`Code{skills,cwd,history}` = 默认
   code bundle；`Custom(PhaseHooks)` = 自带 bundle，如 bot preset 或 SDK 的合并 bundle），注入 operands、
   `Tracer`、`RunConfig`（`with_tracer` / `with_run_config` / `with_preset`）。Engine 单回合一次性：借用
@@ -272,6 +290,37 @@ provider config seam 见 ADR-0016，扩展 seam 见下文「可移植 Engine 与
   `event_stream(&self)` 订阅 bus 并转发为 `EventStream`（实现 `futures_core::Stream`，drop 时 unsubscribe）。
   operand 仍是同步 trait，异步宿主用宿主侧 `block_on` shim 在专用线程过桥。只依赖 `futures-*`，
   **core/app/sdk 不引 tokio**（由 `architecture.rs::engine_layers_declare_no_tokio` 断言）。GUI/FFI 继续走同步面。
+
+### crates/sdk 会话选项与逐迭代策略（ADR-0034）
+
+`AgentSessionOptions` 的四个新增 builder 都是**创建时配置、不持久化**：续会时宿主按自己的
+system prompt 一样重新提供；未设置时循环逐字节保持旧行为。
+
+- `with_thinking(bool)` / `with_temperature(f32)`：循环迭代请求的静态默认，只叠加在会话的 loop
+  provider 配置上；turn-end compaction 仍用 `AgentSession.config` 的固定配置。非有限静态温度由
+  `create_agent_session` 拒绝；没有范围 clamp，provider 自有合法范围（ADR-0016）。
+- `with_provider_policy(Arc<ProviderPolicy>)`：`ProviderPolicy`（别名
+  `dyn Fn(usize) -> ProviderSettingsPatch + Send + Sync`）在每次 provider 请求前经 `pre_chat`
+  adapter 求值，入参是
+  即将发出的请求的 1-based **Iteration**（首轮、工具续轮、follow-up 追加的迭代都算）。`Some`
+  字段对该请求权威，`None` 回落到 hook sticky 覆盖再回落静态/base；瞬时 patch 每轮被内核清空，
+  上一轮的决策不泄漏。policy 返回非有限温度在请求前让本轮以 `Err` 失败。
+- `with_after_iteration(Arc<AfterIterationHook>)`：`AfterIterationHook`（别名 `dyn Fn(&mut
+  AfterIterationCtx) -> Result<IterationAction, String> + Send + Sync`）是单个在创建时固定的 hook，
+  经 `post_iteration` adapter 挂到上节所述边界。`AfterIterationCtx` 暴露 1-based `iteration`
+  （字段兼 `iteration()`）、只读 `messages()`（含刚落库的工具结果）、可多次按调用顺序 staging 的
+  `append_user_message`、`set_thinking` / `reset_thinking` 与 `set_temperature -> Result<(), String>`
+  / `reset_temperature`（非有限值在 setter 处即拒绝）。adapter 先缓冲全部变更，只在闭包返回 `Ok`
+  后才写入 `RunState`；`Err` 时一个追加或覆盖都不生效。`IterationAction::Continue` flush 后继续，
+  `Stop` flush 后走 `Abort` 并以 `Completed` 收尾；两者都不产生新事件或停止原因。
+- **接线顺序**：每个回合以 `preset::code_phase_hooks` 起步，`pre_chat` 依次追加 steering drain
+  与 provider policy adapter，`before_stop` 依次追加 steering 与 follow-up adapter（ADR-0033 的
+  先 steering 后 follow-up 不变），`post_iteration` 在 code 默认 hooks 之后追加 after-iteration
+  adapter，再以 `Preset::Custom` 交给 Engine。SDK 只负责接线，策略实现仍在 core/app。
+- **Engine 重导出**：`slimcode-sdk` 从 app/core 精选重导出 `Engine` / `Preset` / `PhaseHooks` /
+  `RunSpec` / `RunState` / `HookAction` / `ToolHookAction` / `RunConfig` / `Tracer` /
+  `ProviderSettingsPatch` 等构造与 hook 类型，外部宿主只依赖 `slimcode-sdk` 就能直接搭 Engine；
+  `slimcode-app` 仍是实现归属。同步 `prompt` 与 `prompt_async` 走同一组选项，行为一致。
 
 ### crates/commands 命令注册表（`slimcode-commands`）
 

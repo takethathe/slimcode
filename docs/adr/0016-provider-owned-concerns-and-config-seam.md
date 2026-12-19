@@ -1,5 +1,9 @@
 # Provider-owned concerns ride a config seam; the provider owns its wire quirks
 
+> **Revised by [ADR-0034](./0034-per-iteration-provider-settings-and-after-iteration-hook.md):**
+> `ProviderConfig` also carries the thinking flag and an optional sampling temperature (D1/D2/D3);
+> the provider-owned boundary and byte determinism stay unchanged.
+
 Adding a second provider would have exposed a boundary nobody had written down: which settings belong
 to the LLM endpoint and which belong to the runner? The `cache` flag had landed in `BailianConfig`
 (the endpoint config), which was right in spirit but wrong in two ways — the type name leaked the
@@ -17,8 +21,9 @@ the seam on every call.
 
 Ask: *"if I swapped the provider, would this behave differently?"*
 
-- **Yes → provider-owned** (`ProviderConfig`, `slimcode-ai`): api key, base URL, model, and the
-  explicit-cache flag. The cache mark's syntax *and* placement also live here — the provider decides
+- **Yes → provider-owned** (`ProviderConfig`, `slimcode-ai`): api key, base URL, model, the
+  explicit-cache flag, the thinking flag (`enable_thinking`), and an optional sampling
+  `temperature`. The cache mark's syntax *and* placement also live here — the provider decides
   which messages carry `cache_control` and in what shape, because that is exactly what changes when
   the endpoint changes.
 - **No, the runner runs differently → runtime config** (`RunConfig`, `slimcode-core`): currently only
@@ -29,7 +34,8 @@ Ask: *"if I swapped the provider, would this behave differently?"*
 
 ### D2 — `BailianConfig` is renamed `ProviderConfig`; the name stops leaking
 
-The type is pure provider data (`api_key`, `base_url`, `model`, `cache`), its 3-arg `new`, its
+The type is pure provider data (`api_key`, `base_url`, `model`, `cache`, `enable_thinking`,
+`temperature: Option<f32>`), its 3-arg `new`, its
 `with_cache(bool)` builder, its `cache: true` default and its `chat_completions_url()` all keep their
 current shape — only the name changes, from `BailianConfig` to `ProviderConfig`. `app` and `cli`
 must not know which provider sits below the seam; `BailianProvider` (the concrete implementation)
@@ -38,10 +44,11 @@ stays a `slimcode-ai` detail that only the composition seam names (ADR-0022).
 ### D3 — The provider is stateless; config crosses `chat`
 
 `BailianProvider::new()` builds only the HTTP client and takes no config. `Provider::chat` gains a
-`config: &ProviderConfig` parameter, and the provider reads model / base URL / api key / cache from
-it on every call. One instance is therefore reusable across configs — which is what makes the seam
-testable (a fake provider sees the exact resolved config) and what a future runtime config switch
-needs. `AgentRunner` and `run_turn` carry the config alongside `cancel` and hand it to every `chat`.
+`config: &ProviderConfig` parameter, and the provider reads model / base URL / api key / cache /
+`enable_thinking` / `temperature` from it on every call. One instance is therefore reusable across
+configs — which is what makes the seam testable (a fake provider sees the exact resolved config) and
+what a future runtime config switch needs. `AgentRunner` and `run_turn` carry the config alongside
+`cancel` and hand it to every `chat`.
 
 ### D4 — No tool sort: order is already deterministic
 

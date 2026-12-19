@@ -401,6 +401,44 @@ impl Extensions {
 #[derive(Clone, Debug)]
 pub struct AbortReason(pub String);
 
+/// A partial per-request overlay on the base [`ProviderConfig`] (a "provider
+/// settings patch"). A field left `None` has no opinion and inherits the layer
+/// below. Precedence, lowest to highest:
+///
+/// 1. the base config — [`RunSpec::provider_config`], immutable for the run;
+/// 2. the sticky patch on [`RunState`] — set/reset by any phase hook, persisting
+///    across iterations until changed;
+/// 3. the transient per-request patch on [`RunState`] — installed through
+///    [`RunState::set_request_patch`] (e.g. by a provider-policy adapter in a
+///    `pre_chat` hook) and cleared at the top of every loop pass before
+///    `pre_chat` runs, so one request's decision never leaks into the next.
+///
+/// The kernel computes the effective config immediately before each provider
+/// call. When both overlays are empty the base config is passed through
+/// unchanged, keeping the default path byte-for-byte identical (the
+/// equivalence gate).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ProviderSettingsPatch {
+    /// Override the wire `enable_thinking` flag. `None` inherits the layer below.
+    pub thinking: Option<bool>,
+    /// Override the wire `temperature`. `None` inherits the layer below. The
+    /// value is carried verbatim; the kernel rejects non-finite values before
+    /// the provider call, so no invalid float ever reaches a wire.
+    pub temperature: Option<f32>,
+}
+
+/// Reject non-finite sampling temperatures before they reach a provider wire.
+/// Finiteness is the only check: the legal range stays provider-owned (ADR-0016).
+/// Every boundary that accepts a temperature uses this one helper so the error
+/// wording is identical.
+pub fn ensure_finite_temperature(temperature: f32) -> Result<(), String> {
+    if temperature.is_finite() {
+        Ok(())
+    } else {
+        Err(format!("temperature must be finite, got {temperature}"))
+    }
+}
+
 /// The mutable state a run threads through the phases of one turn (ADR-0031
 /// D2): the message history so far, the loop counters, and a typed
 /// cross-phase [`Extensions`] map. Hooks receive it by `&mut` and may rewrite
@@ -430,6 +468,15 @@ pub struct RunState {
     pub initial_message_count: usize,
     /// Cross-phase typed state, empty at the start of each turn.
     pub extensions: Extensions,
+    /// Sticky provider-settings overlay. Set/reset by hooks and kept for the
+    /// rest of the run; `None` fields inherit the base config. Private so only
+    /// the kernel computes the effective config from it.
+    provider_patch: ProviderSettingsPatch,
+    /// Transient per-request provider-settings overlay, cleared at the top of
+    /// every loop pass before `pre_chat` hooks run. A policy adapter can install
+    /// a patch here for the upcoming request without it surviving into the
+    /// next one. Private for the same reason as [`RunState::provider_patch`].
+    request_patch: ProviderSettingsPatch,
     /// User messages a phase staged and the kernel has not flushed yet. Private
     /// so the flush order (history push, then `AgentEvent::Message`) stays the
     /// kernel's alone (ADR-0033 D2).
@@ -446,11 +493,88 @@ impl RunState {
         self.staged.push(AgentMessage::text(Role::User, text));
     }
 
+    /// Set the sticky thinking override for the rest of this run. Every later
+    /// provider request uses `thinking` until [`RunState::reset_thinking`] is
+    /// called, even though the base [`RunSpec::provider_config`] stays immutable.
+    pub fn set_thinking(&mut self, thinking: bool) {
+        self.provider_patch.thinking = Some(thinking);
+    }
+
+    /// Clear the sticky thinking override so later requests inherit the base
+    /// config again.
+    pub fn reset_thinking(&mut self) {
+        self.provider_patch.thinking = None;
+    }
+
+    /// Set the sticky temperature override for the rest of this run. A
+    /// non-finite value (NaN, `±inf`) is rejected here with an error and leaves
+    /// the current override untouched; the kernel also checks immediately
+    /// before every provider call as a backstop.
+    pub fn set_temperature(&mut self, temperature: f32) -> Result<(), String> {
+        ensure_finite_temperature(temperature)?;
+        self.provider_patch.temperature = Some(temperature);
+        Ok(())
+    }
+
+    /// Clear the sticky temperature override so later requests inherit the base
+    /// config again.
+    pub fn reset_temperature(&mut self) {
+        self.provider_patch.temperature = None;
+    }
+
+    /// Install a transient provider-settings patch for the upcoming provider
+    /// request only. This slot takes precedence over the sticky overlay and is
+    /// cleared by the kernel at the top of every loop pass, before `pre_chat`
+    /// hooks run — so a hook (e.g. a provider-policy adapter) can set it once
+    /// per request without it leaking into a later request. Fields left `None`
+    /// inherit the sticky overlay and then the base config. It is public
+    /// because the SDK's provider-policy adapter lives in a separate crate and
+    /// installs its transient patch from `pre_chat`.
+    pub fn set_request_patch(&mut self, patch: ProviderSettingsPatch) {
+        self.request_patch = patch;
+    }
+
+    /// Clear the transient per-request patch. The kernel calls this at the top
+    /// of each loop pass; it is public so a hook in a separate crate (the SDK's
+    /// provider-policy adapter) can also withdraw a patch it installed earlier
+    /// in the same pass.
+    pub fn clear_request_patch(&mut self) {
+        self.request_patch = ProviderSettingsPatch::default();
+    }
+
     /// Kernel-only: take everything staged since the last flush, in staging
     /// order, leaving the buffer empty.
     fn take_staged(&mut self) -> Vec<AgentMessage> {
         std::mem::take(&mut self.staged)
     }
+}
+
+/// Compute the effective provider config for one request by layering the run
+/// state's patches over the immutable base: base < sticky < transient, field by
+/// field. Returns `None` when neither overlay carries a value, so the caller
+/// can pass the original base reference through unchanged (the byte-equivalence
+/// gate).
+fn effective_provider_config(base: &ProviderConfig, state: &RunState) -> Option<ProviderConfig> {
+    let thinking = state
+        .request_patch
+        .thinking
+        .or(state.provider_patch.thinking);
+    let temperature = state
+        .request_patch
+        .temperature
+        .or(state.provider_patch.temperature);
+
+    if thinking.is_none() && temperature.is_none() {
+        return None;
+    }
+    let mut effective = base.clone();
+    if let Some(thinking) = thinking {
+        effective.enable_thinking = thinking;
+    }
+    if let Some(temperature) = temperature {
+        effective.temperature = Some(temperature);
+    }
+    Some(effective)
 }
 
 /// The `pre_turn` / `pre_chat` / `post_iteration` callback shape: read the
@@ -768,6 +892,8 @@ impl<'a> AgentRunner<'a> {
             iterations: 0,
             initial_message_count,
             extensions: Extensions::default(),
+            provider_patch: ProviderSettingsPatch::default(),
+            request_patch: ProviderSettingsPatch::default(),
             staged: Vec::new(),
         };
 
@@ -810,6 +936,12 @@ impl<'a> AgentRunner<'a> {
             StopReason::Completed
         } else {
             'run: loop {
+                // Clear the transient per-request patch at the top of every
+                // loop pass, before any `pre_chat` hook can install a new one.
+                // A policy decision made for one request therefore cannot leak
+                // into the next; sticky overrides are untouched.
+                state.clear_request_patch();
+
                 // Boundary: a cancel between iterations (or before the first
                 // request) stops before any provider call is made.
                 if self.cancel.is_cancelled() {
@@ -874,6 +1006,20 @@ impl<'a> AgentRunner<'a> {
                 // cancel: this flag keeps it from being swallowed as a silent
                 // cancelled stop (a broken frontend must surface its error).
                 let mut sink_failed = false;
+                // Layer the base config with this request's patches. With no
+                // patch, `effective` is `None` and the base reference is passed
+                // straight through, keeping the default path byte-identical.
+                let effective = effective_provider_config(self.provider_config, &state);
+                let request_config: &ProviderConfig =
+                    effective.as_ref().unwrap_or(self.provider_config);
+                // Kernel backstop: reject a non-finite temperature before the
+                // provider is called, even when a hook bypassed the setter by
+                // installing a transient patch. Returning here skips both the
+                // request and `after_turn` (the error path).
+                if let Some(temperature) = request_config.temperature {
+                    ensure_finite_temperature(temperature)?;
+                }
+
                 // provider.chat span: opened around the request so its
                 // latency / attributes land even on a failed transport (the
                 // recorder drops on every exit path below). With no tracer the
@@ -881,14 +1027,14 @@ impl<'a> AgentRunner<'a> {
                 // byte-identical to `chat` (the equivalence gate).
                 let mut chat_span = self.span("provider.chat");
                 if let Some(s) = chat_span.as_mut() {
-                    s.record("model", &self.provider_config.model);
+                    s.record("model", &request_config.model);
                 }
                 let mut noop_recorder = SpanRecorder::noop();
                 let recorder: &mut SpanRecorder = chat_span.as_mut().unwrap_or(&mut noop_recorder);
                 let result = provider.chat_traced(
                     &convert(system, &state.messages),
                     &tool_specs,
-                    self.provider_config,
+                    request_config,
                     self.cancel,
                     &mut |delta: Delta| {
                         if let Err(e) =
@@ -1554,6 +1700,20 @@ mod tests {
             .filter(|e| matches!(e, AgentEvent::Turn { .. }))
             .count();
         Ok((messages, turns, stop, events))
+    }
+
+    // --- provider settings -------------------------------------------------
+
+    #[test]
+    fn ensure_finite_temperature_accepts_finite_values_and_rejects_non_finite() {
+        ensure_finite_temperature(0.0).expect("zero is finite");
+        ensure_finite_temperature(-273.15).expect("negative is finite");
+        for value in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(
+                ensure_finite_temperature(value),
+                Err(format!("temperature must be finite, got {value}"))
+            );
+        }
     }
 
     // --- assemble ----------------------------------------------------------

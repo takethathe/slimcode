@@ -209,6 +209,11 @@ pub struct WireRequest<'a> {
     /// the flag.
     #[serde(skip_serializing_if = "is_true")]
     pub enable_thinking: bool,
+    /// Optional sampling temperature. Omitted entirely when unset, so an
+    /// ordinary request keeps its byte shape; a host that sets it gets a JSON
+    /// number, serialized verbatim (the provider owns the valid range).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub temperature: Option<f32>,
     pub stream: bool,
     pub stream_options: WireStreamOptions,
 }
@@ -1110,6 +1115,7 @@ mod tests {
             parallel_tool_calls,
             max_tokens: None,
             enable_thinking: true,
+            temperature: None,
             stream: true,
             stream_options: WireStreamOptions {
                 include_usage: true,
@@ -1413,6 +1419,24 @@ mod tests {
             serde_json::to_value(&req).unwrap()["enable_thinking"],
             serde_json::json!(false)
         );
+    }
+
+    #[test]
+    fn request_omits_temperature_when_unset_and_serializes_it_when_set() {
+        // The default (None) keeps an ordinary request byte-identical; a host
+        // that opts into sampling sends a JSON number, carried verbatim (no
+        // range clamp — the provider owns the valid range).
+        let req = wire_request(Vec::new(), None);
+        assert!(
+            serde_json::to_value(&req)
+                .unwrap()
+                .get("temperature")
+                .is_none()
+        );
+
+        let mut req = wire_request(Vec::new(), None);
+        req.temperature = Some(0.5);
+        assert_eq!(serde_json::to_value(&req).unwrap()["temperature"], 0.5);
     }
 
     #[test]

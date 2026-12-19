@@ -48,29 +48,193 @@ use slimcode_app::context::{ContextBuilder, Environment};
 use slimcode_app::context_files::{load_context_files, resolve_project_home};
 use slimcode_app::engine;
 use slimcode_app::preset;
-use slimcode_app::render::Renderer;
 use slimcode_app::session::{SessionStore, infer_title, new_session_id, now_rfc3339, project_key};
 use slimcode_app::skills::SkillStore;
 use slimcode_app::tools;
-use slimcode_app::{
-    BailianProvider, CancelToken, FollowUpQueue, MessageStopReason, Preset, ProviderConfig, Role,
-    RunConfig, Session, UserMessageQueue, drain_user_messages_before_stop,
-    drain_user_messages_pre_chat, follow_up_when_stopped,
-};
 
-/// Re-exports of the `slimcode-app` types this crate's public API names
+/// Re-exports of the `slimcode-app` / core types this crate's public API names
 /// ([`Provider`] / [`Tool`] / [`Skill`] on [`AgentSessionOptions`],
 /// [`AgentMessage`] / [`StopReason`] / [`TokenUsage`] / [`DisplayItem`] on the
-/// event and accessor surface), so a host can depend on `slimcode-sdk` alone.
-pub use slimcode_app::render::DisplayItem;
+/// event and accessor surface), plus the curated Engine construction/hook seam
+/// so a host can depend on `slimcode-sdk` alone — no second direct
+/// `slimcode-app` dependency. [`Context`] and [`Renderer`] are included because
+/// [`Engine::run_turn`] names them; [`ensure_finite_temperature`] is shared with
+/// hosts so every boundary reports the same error.
+pub use slimcode_app::context::Context;
+pub use slimcode_app::render::{DisplayItem, Renderer};
 pub use slimcode_app::skills::Skill;
-pub use slimcode_app::{AgentMessage, Provider, StopReason, TokenUsage, Tool};
+pub use slimcode_app::{
+    AbortReason, AfterChat, AfterChatHook, AfterTool, AfterToolHook, AfterTurn, AfterTurnHook,
+    AgentMessage, BailianProvider, BeforeStop, CancelToken, Delta, Engine, Extensions,
+    FinishReason, FollowUpQueue, GateHook, HookAction, Message, MessageStopReason, PhaseHooks,
+    PostIteration, PreChat, PreTool, PreToolHook, PreTurn, Preset, Provider, ProviderConfig,
+    ProviderSettingsPatch, Role, RunConfig, RunSpec, RunState, Session, StopReason, TokenUsage,
+    Tool, ToolDecision, ToolHookAction, ToolSpec, Tracer, UserMessageQueue,
+    drain_user_messages_before_stop, drain_user_messages_pre_chat, ensure_finite_temperature,
+    follow_up_when_stopped,
+};
 
 /// The runtime-agnostic async facade over the synchronous kernel (ADR-0031 D3,
 /// engine ticket 07): a [`PromptFuture`] for a turn driven on a dedicated OS
 /// thread and an [`EventStream`] of the session's read-only events, reached
 /// through [`AgentSession::prompt_async`] / [`AgentSession::event_stream`].
 pub use facade::{EventStream, PromptFuture};
+
+/// What an after-iteration hook asks the loop to do once its staged changes
+/// have been applied.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IterationAction {
+    /// Flush the staged messages and run the next iteration.
+    Continue,
+    /// Flush the staged messages, then end the turn as an ordinary completion
+    /// through the kernel's existing abort path.
+    Stop,
+}
+
+/// The host callback fixed at session creation by
+/// [`AgentSessionOptions::with_after_iteration`]. `Send + Sync` keeps an
+/// [`AgentSession`] movable across threads (including the async facade's
+/// dedicated kernel thread).
+pub type AfterIterationHook =
+    dyn Fn(&mut AfterIterationCtx) -> Result<IterationAction, String> + Send + Sync;
+
+/// The provider policy fixed at session creation by
+/// [`AgentSessionOptions::with_provider_policy`]. It is called before every
+/// provider request with the upcoming 1-based iteration number and returns a
+/// partial patch. `Send + Sync` keeps an [`AgentSession`] movable across
+/// threads (including the async facade's dedicated kernel thread).
+pub type ProviderPolicy = dyn Fn(usize) -> ProviderSettingsPatch + Send + Sync;
+
+/// Adapt one SDK provider policy to the kernel's `pre_chat` phase. The kernel
+/// clears the transient per-request patch at the top of every loop pass before
+/// running `pre_chat`, so installing the patch here naturally scopes it to the
+/// upcoming request; the sticky hook patch and the static loop config remain
+/// the layers below it. `pre_chat` runs before the kernel increments
+/// `RunState::iterations`, so the upcoming 1-based iteration is
+/// `state.iterations + 1`.
+fn provider_policy_adapter(policy: Arc<ProviderPolicy>) -> PreChat<'static> {
+    PreChat(Box::new(move |_spec, state| {
+        let iteration = state.iterations + 1;
+        let patch = policy(iteration);
+        // Validate before installing: an `Err` here makes the kernel fail the
+        // turn ahead of the provider call, with no `after_turn` / `Stop` and
+        // no configuration mutation, exactly like a provider error.
+        if let Some(temperature) = patch.temperature {
+            ensure_finite_temperature(temperature)?;
+        }
+        state.set_request_patch(patch);
+        Ok(HookAction::Continue)
+    }))
+}
+
+/// One buffered provider-setting change. The adapter applies these to
+/// [`RunState`] only after the host closure returns `Ok`, so a hook error
+/// leaves the run's settings untouched. `None` means "reset to the layer
+/// below".
+enum PendingSetting {
+    Thinking(Option<bool>),
+    Temperature(Option<f32>),
+}
+
+/// The read-only view and append-only staging surface handed to an
+/// after-iteration hook. There is no way to rewrite, truncate or insert into
+/// the existing history here: appended user messages go through the kernel's
+/// staged-message path, the single emission point for `AgentEvent::Message`.
+/// The set/reset pairs mirror [`RunState`]'s provider-override operations: the
+/// host needs the same decisions at the hook boundary, and the context buffers
+/// them so a hook error leaves the run atomic.
+pub struct AfterIterationCtx {
+    /// The 1-based iteration that just finished (the kernel's
+    /// `RunState::iterations` at the `post_iteration` boundary).
+    pub iteration: usize,
+    messages: Vec<AgentMessage>,
+    appended: Vec<String>,
+    settings: Vec<PendingSetting>,
+}
+
+impl AfterIterationCtx {
+    /// The 1-based iteration that just finished, including every tool result
+    /// of its batch. Also available as the public [`Self::iteration`] field.
+    pub fn iteration(&self) -> usize {
+        self.iteration
+    }
+
+    /// The full history at this boundary, including the tool results that
+    /// just landed, as a read-only snapshot.
+    pub fn messages(&self) -> &[AgentMessage] {
+        &self.messages
+    }
+
+    /// Stage one user message for the next iteration. Repeated calls are
+    /// flushed in call order, after the hook returns `Ok`.
+    pub fn append_user_message(&mut self, text: impl Into<String>) {
+        self.appended.push(text.into());
+    }
+
+    /// Override the thinking flag for this and later iterations in the turn.
+    pub fn set_thinking(&mut self, thinking: bool) {
+        self.settings.push(PendingSetting::Thinking(Some(thinking)));
+    }
+
+    /// Drop the thinking override, falling back to the session's base layer.
+    pub fn reset_thinking(&mut self) {
+        self.settings.push(PendingSetting::Thinking(None));
+    }
+
+    /// Override the sampling temperature for this and later iterations. A
+    /// non-finite value is rejected here and leaves every buffered setting and
+    /// message untouched; the valid range remains the provider's concern.
+    pub fn set_temperature(&mut self, temperature: f32) -> Result<(), String> {
+        ensure_finite_temperature(temperature)?;
+        self.settings
+            .push(PendingSetting::Temperature(Some(temperature)));
+        Ok(())
+    }
+
+    /// Drop the temperature override, falling back to the session's base layer.
+    pub fn reset_temperature(&mut self) {
+        self.settings.push(PendingSetting::Temperature(None));
+    }
+}
+
+/// Adapt one SDK after-iteration hook to the kernel's `post_iteration` phase.
+/// The kernel runs this boundary only after a tool batch has landed, never at
+/// the would-stop final answer, after cancellation / pre-tool abort, or on a
+/// provider error — so no second boundary is added here.
+fn after_iteration_adapter(hook: Arc<AfterIterationHook>) -> PostIteration<'static> {
+    PostIteration(Box::new(move |_spec, state| {
+        let mut ctx = AfterIterationCtx {
+            iteration: state.iterations,
+            messages: state.messages.clone(),
+            appended: Vec::new(),
+            settings: Vec::new(),
+        };
+        let action = hook(&mut ctx)?;
+        // Nothing above touched `state`: an `Err` returns with zero mutations,
+        // so the kernel skips `after_turn`, `Stop`, and this phase's flush.
+        for setting in ctx.settings {
+            match setting {
+                PendingSetting::Thinking(Some(thinking)) => state.set_thinking(thinking),
+                PendingSetting::Thinking(None) => state.reset_thinking(),
+                // The context already rejected non-finite values, so the
+                // kernel's backstop cannot fire here.
+                PendingSetting::Temperature(Some(temperature)) => {
+                    let _ = state.set_temperature(temperature);
+                }
+                PendingSetting::Temperature(None) => state.reset_temperature(),
+            }
+        }
+        for text in ctx.appended {
+            state.stage_user_message(text);
+        }
+        match action {
+            IterationAction::Continue => Ok(HookAction::Continue),
+            IterationAction::Stop => Ok(HookAction::Abort {
+                reason: "after-iteration hook stopped the turn".to_string(),
+            }),
+        }
+    }))
+}
 
 /// One event delivered to a subscriber during a turn, in subscription order.
 ///
@@ -184,6 +348,32 @@ pub struct AgentSessionOptions {
     /// its own consolidation, or disables the step with
     /// `slimcode_app::preset::noop_turn_end`.
     pub turn_end: Option<Arc<preset::TurnEndComponent>>,
+    /// Static default for the thinking flag on **loop iteration requests
+    /// only**. `None` leaves today's behavior (thinking on, wire omits
+    /// `enable_thinking`); turn-end compaction keeps its own fixed flag.
+    /// This is creation-time session configuration: it is **not persisted**,
+    /// so a host resuming a session supplies the same option again.
+    pub thinking: Option<bool>,
+    /// Static default sampling temperature for **loop iteration requests
+    /// only**. `None` leaves the wire field omitted; turn-end compaction
+    /// keeps its own fixed (unset) temperature. A non-finite value is
+    /// rejected by [`create_agent_session`]. This is creation-time session
+    /// configuration: it is **not persisted**, so a host resuming a session
+    /// supplies the same option again.
+    pub temperature: Option<f32>,
+    /// Single after-iteration hook, fixed at session creation. It runs at the
+    /// kernel's `post_iteration` boundary after every applied tool batch; a
+    /// host needing several behaviors composes them in one closure. Creation
+    /// time only: it is **not persisted**, so a resumed session supplies its
+    /// hook again.
+    pub after_iteration: Option<Arc<AfterIterationHook>>,
+    /// Per-iteration provider policy, fixed at session creation and called
+    /// before every provider request with the upcoming 1-based iteration
+    /// number. A `Some` field of the returned patch is authoritative for that
+    /// request; a `None` field inherits the after-iteration hook's sticky
+    /// override and then the static option / base config. Creation time only:
+    /// it is **not persisted**, so a resumed session supplies its policy again.
+    pub provider_policy: Option<Arc<ProviderPolicy>>,
 }
 
 impl AgentSessionOptions {
@@ -205,6 +395,10 @@ impl AgentSessionOptions {
             system_prompt: None,
             system_prompt_exact: false,
             turn_end: None,
+            thinking: None,
+            temperature: None,
+            after_iteration: None,
+            provider_policy: None,
         }
     }
 
@@ -298,6 +492,47 @@ impl AgentSessionOptions {
         self.turn_end = Some(turn_end);
         self
     }
+
+    /// Static thinking default for loop iteration requests only (creation-time
+    /// configuration, not persisted — re-supply on resume). Unset keeps
+    /// today's behavior; compaction's own flag is unaffected.
+    pub fn with_thinking(mut self, thinking: bool) -> Self {
+        self.thinking = Some(thinking);
+        self
+    }
+
+    /// Static sampling-temperature default for loop iteration requests only
+    /// (creation-time configuration, not persisted — re-supply on resume).
+    /// Unset keeps the wire field omitted; compaction keeps its unset
+    /// temperature. Non-finite values make [`create_agent_session`] return
+    /// `Err`; the valid range is the provider's to own, so no clamp is applied.
+    pub fn with_temperature(mut self, temperature: f32) -> Self {
+        self.temperature = Some(temperature);
+        self
+    }
+
+    /// Register the single after-iteration hook for this session (creation-time
+    /// configuration, not persisted — re-supply on resume). It sees each
+    /// finished tool-call iteration's 1-based number and read-only history,
+    /// may append user messages and adjust provider settings, and decides
+    /// whether to continue or stop. Unset keeps the loop byte-identical.
+    pub fn with_after_iteration(mut self, hook: Arc<AfterIterationHook>) -> Self {
+        self.after_iteration = Some(hook);
+        self
+    }
+
+    /// Register the per-iteration provider policy for this session
+    /// (creation-time configuration, not persisted — re-supply on resume).
+    /// The callback receives the upcoming request's 1-based iteration number
+    /// — 1 for the first request of a turn, then every tool continuation and
+    /// every iteration added by a follow-up — and returns a partial patch.
+    /// Unset fields fall back to the hook override then the static default;
+    /// a non-finite temperature fails the turn. Unset keeps the loop
+    /// byte-identical.
+    pub fn with_provider_policy(mut self, policy: Arc<ProviderPolicy>) -> Self {
+        self.provider_policy = Some(policy);
+        self
+    }
 }
 
 /// The per-session state behind the mutex, mirroring the TUI's take/put
@@ -367,6 +602,13 @@ pub struct AgentSession {
     // Immutable per-session resources (never change; SessionStore methods
     // take &self), kept outside the mutex.
     config: ProviderConfig,
+    /// The base config layered with the static thinking / temperature
+    /// options, handed to the Engine for **loop iteration requests only**.
+    /// Turn-end compaction keeps using [`Self::config`], so its fixed
+    /// provider settings never inherit these static defaults. Derived once
+    /// at creation from options that are not persisted — a resumed session
+    /// gets the same values again from its host.
+    loop_config: ProviderConfig,
     environment: Environment,
     context_files: Vec<slimcode_app::context_files::ContextFile>,
     skills: Vec<Skill>,
@@ -380,6 +622,13 @@ pub struct AgentSession {
     /// stays `Send + Sync`; the code preset's default compaction unless
     /// [`AgentSessionOptions::with_turn_end`] swapped it out.
     turn_end: Arc<preset::TurnEndComponent>,
+    /// The host's after-iteration hook, fixed at creation and shared across
+    /// threads (`prompt_async` moves an `Arc<Self>` to the kernel thread).
+    after_iteration: Option<Arc<AfterIterationHook>>,
+    /// The host's provider policy, fixed at creation for the same reason. Its
+    /// patch is installed as a transient `RunState` overlay by a `pre_chat`
+    /// adapter, so it is never persisted across turns or requests.
+    provider_policy: Option<Arc<ProviderPolicy>>,
 }
 
 /// Create an [`AgentSession`], assembling the services exactly like the CLI
@@ -403,6 +652,14 @@ pub struct AgentSession {
 /// code-preset phase-hook bundle is registered on the run: its `pre_tool`
 /// interception serves a model `read` of a skill's own `SKILL.md` as the skill
 /// activation block (ADR-0031 D5).
+///
+/// [`AgentSessionOptions::with_thinking`] and
+/// [`AgentSessionOptions::with_temperature`] set static defaults for loop
+/// iteration requests only; they are creation-time session configuration and
+/// are **not persisted**. A host that resumes a session supplies the same
+/// options again, just as it supplies its own system prompt. Turn-end
+/// compaction keeps its own fixed provider settings. A non-finite temperature
+/// is rejected here before a session is created.
 pub fn create_agent_session(options: AgentSessionOptions) -> Result<AgentSession, String> {
     let cwd = options
         .cwd
@@ -424,6 +681,24 @@ pub fn create_agent_session(options: AgentSessionOptions) -> Result<AgentSession
         cache: options.cache,
         api_key: options.api_key,
     })?;
+    // A non-finite static temperature can never become a valid JSON number
+    // on the wire, so reject it before any session state is created. No range
+    // clamp: the provider owns the valid range (ADR-0016).
+    if let Some(temperature) = options.temperature {
+        ensure_finite_temperature(temperature)?;
+    }
+    // Static defaults apply to loop iteration requests only. Layering them
+    // onto a clone keeps the base `app.provider` intact for turn-end
+    // compaction, whose provider settings stay fixed. Options are
+    // creation-time only and are never persisted; a resumed session's host
+    // supplies them again.
+    let mut loop_config = app.provider.clone();
+    if let Some(thinking) = options.thinking {
+        loop_config.enable_thinking = thinking;
+    }
+    if let Some(temperature) = options.temperature {
+        loop_config.temperature = Some(temperature);
+    }
     // `with_home` pins the slimcode home (session store root, skills and
     // context-file discovery, `Environment.global_home`); without it the
     // process-level `SLIMCODE_HOME` (or the default user home) is used,
@@ -531,6 +806,7 @@ pub fn create_agent_session(options: AgentSessionOptions) -> Result<AgentSession
         bus_tx,
         next_listener_id: AtomicUsize::new(0),
         config: app.provider,
+        loop_config,
         environment,
         context_files,
         skills,
@@ -541,6 +817,8 @@ pub fn create_agent_session(options: AgentSessionOptions) -> Result<AgentSession
         turn_end: options
             .turn_end
             .unwrap_or_else(|| Arc::new(preset::compaction_turn_end)),
+        after_iteration: options.after_iteration,
+        provider_policy: options.provider_policy,
     })
 }
 
@@ -771,6 +1049,16 @@ impl AgentSession {
             phases
                 .pre_chat
                 .push(drain_user_messages_pre_chat(self.steering.clone()));
+            // The provider policy rides the same `pre_chat` phase, after
+            // steering's drain adapter: an abort there ends the pass without
+            // a pointless policy evaluation. The kernel clears its transient
+            // request patch before these hooks run, so each evaluation is
+            // scoped to the request that follows.
+            if let Some(policy) = &self.provider_policy {
+                phases
+                    .pre_chat
+                    .push(provider_policy_adapter(Arc::clone(policy)));
+            }
             phases
                 .before_stop
                 .push(drain_user_messages_before_stop(self.steering.clone()));
@@ -781,7 +1069,19 @@ impl AgentSession {
             phases
                 .before_stop
                 .push(follow_up_when_stopped(self.follow_up.clone()));
-            let mut engine = engine::Engine::new(&mut provider, &tools, &self.config)
+            // The host's after-iteration hook rides the kernel's existing
+            // `post_iteration` phase, after the code preset's hooks. The
+            // adapter buffers everything and only mutates `RunState` on `Ok`,
+            // so an error takes the provider-error path with zero changes.
+            if let Some(hook) = &self.after_iteration {
+                phases
+                    .post_iteration
+                    .push(after_iteration_adapter(Arc::clone(hook)));
+            }
+            // The loop-only config carries the static thinking / temperature
+            // defaults; turn-end compaction still uses `self.config`, so its
+            // provider settings stay fixed (ticket 01).
+            let mut engine = engine::Engine::new(&mut provider, &tools, &self.loop_config)
                 .with_preset(Preset::Custom(phases))
                 .with_run_config(cfg);
             engine.run_turn(
