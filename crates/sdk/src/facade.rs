@@ -33,7 +33,7 @@ use std::task::{Context, Poll};
 use futures_channel::{mpsc, oneshot};
 use futures_core::Stream;
 
-use crate::{AgentSession, SdkEvent, StopReason, Unsubscribe};
+use crate::{AgentSession, Part, SdkEvent, StopReason, Unsubscribe};
 
 /// A host-facing handle that resolves with one turn's stop reason once the
 /// dedicated kernel thread finishes it.
@@ -116,7 +116,20 @@ impl AgentSession {
     /// such shim — its operands are already synchronous — which is why the
     /// kernel stays synchronous (ADR-0031 D3).
     pub fn prompt_async(self: Arc<Self>, text: impl Into<String>) -> PromptFuture {
-        let text = text.into();
+        self.chat_async(vec![Part::Text { text: text.into() }])
+    }
+
+    /// Run one whole part-based agent turn on a **dedicated kernel thread**,
+    /// returning a [`PromptFuture`] for its stop reason — the non-blocking
+    /// counterpart of [`AgentSession::chat`].
+    ///
+    /// The synchronous kernel runs unchanged; this only moves it off the
+    /// caller's thread. The parts enter as one `user` message in call order and
+    /// validation (empty list / only empty text) happens synchronously on that
+    /// kernel thread before the turn lock, exactly as in [`AgentSession::chat`].
+    /// Single-flight is the session's own: a concurrent turn — synchronous or
+    /// async — resolves with `"a turn is already running"`.
+    pub fn chat_async(self: Arc<Self>, parts: Vec<Part>) -> PromptFuture {
         let (tx, rx) = oneshot::channel();
         // A named thread so a stuck kernel is identifiable in a host's tooling;
         // `spawn` only fails on resource exhaustion, which surfaces as the
@@ -125,7 +138,7 @@ impl AgentSession {
         let spawned = std::thread::Builder::new()
             .name("slimcode-kernel".to_string())
             .spawn(move || {
-                let result = self.prompt(&text);
+                let result = self.chat(parts);
                 // A dropped receiver means the host stopped caring; the turn
                 // still ran to completion so the session log stays consistent.
                 let _ = tx.send(result);

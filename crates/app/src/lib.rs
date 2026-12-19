@@ -59,7 +59,7 @@ pub use slimcode_core::agent::{
     Tool, ToolDecision, ToolHookAction, Tracer, USER_MESSAGE_QUEUE_CAPACITY, UserMessageQueue,
     drain_user_messages_before_stop, drain_user_messages_pre_chat, ensure_finite_temperature,
 };
-pub use slimcode_core::session::{AgentMessage, Message, MessageStopReason, Role, Session};
+pub use slimcode_core::session::{AgentMessage, Message, MessageStopReason, Part, Role, Session};
 
 pub use engine::{Engine, Preset};
 pub use follow_up::{FollowUpQueue, follow_up_when_stopped};

@@ -268,6 +268,14 @@ _Avoid_: cleanup, pruning, GC
 A single LLM-visible message (role, content parts, tool calls) as it goes on the provider wire, owned by `slimcode-ai`. Produced from an AgentMessage by `to_llm`; never the unit a Session stores.
 _Avoid_: wire message, llm message
 
+**Part**:
+One content element of a Message, owned by `slimcode-ai`: a text part or an Image part, kept in call order so a message can mix them. The unit the SDK `chat` entry accepts and the wire mapper walks; distinct from a ToolCall, which is a separate field on the Message.
+_Avoid_: content type, content block (the provider wire shape), segment
+
+**Image part**:
+A Part carrying a base64 data URL string so a user message can deliver a picture to the model. Only a user message emits it on the wire; an Image part on another role is dropped at the wire boundary. The domain model holds no validation and no cache marker — both are provider concerns.
+_Avoid_: image content, attachment, image block (the provider wire shape)
+
 **AgentMessage**:
 A message in a Session's message history, owned by `slimcode-core`: the user/assistant/tool messages the model sees, plus the session-only CompactSummary it must never see as such. `to_llm` converts the LLM variant or drops the checkpoint on the way to the provider.
 _Avoid_: session message (ambiguous with a session-log record), stored message
@@ -530,7 +538,7 @@ A setting or wire behavior whose implementation differs from provider to provide
 _Avoid_: provider setting, LLM config
 
 **cache mark**:
-The `cache_control: {"type": "ephemeral"}` marker a provider places on the request so the endpoint caches a stable prefix. Placement is provider-owned: the Bailian provider marks the system message and the last cache-able (non-empty-text) conversation message, and serializes every non-empty-text message as array-form content so the prefix bytes stay stable across turns (ADR-0016). Distinct from the **cache flag** (`ProviderConfig.cache`), which merely turns marking on or off.
+The `cache_control: {"type": "ephemeral"}` marker a provider places on the request so the endpoint caches a stable prefix. Placement is provider-owned: the Bailian provider marks the system message and the last cache-able conversation message — one with a text part, or a user message with an Image part, so a pure-image user message can be the endpoint — and serializes every non-empty-text message as array-form content so the prefix bytes stay stable across turns (ADR-0016, ADR-0035 D4). Distinct from the **cache flag** (`ProviderConfig.cache`), which merely turns marking on or off.
 _Avoid_: cache header, cache tag, cache annotation
 
 **config.toml**:

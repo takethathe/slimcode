@@ -71,3 +71,9 @@ mod steering;
 
 #[path = "with_home.rs"]
 mod with_home;
+
+#[path = "part_reexport.rs"]
+mod part_reexport;
+
+#[path = "chat.rs"]
+mod chat;

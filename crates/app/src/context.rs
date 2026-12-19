@@ -8,7 +8,7 @@
 
 use std::path::PathBuf;
 
-use slimcode_core::session::{AgentMessage, Message, Role};
+use slimcode_core::session::{AgentMessage, Message, Part, Role};
 
 use crate::context_files::{ContextFile, format_context_files};
 use crate::skills::{Skill, format_skills_for_prompt};
@@ -147,6 +147,7 @@ pub struct ContextBuilder {
     context_files: Vec<ContextFile>,
     history: Vec<AgentMessage>,
     user: Option<String>,
+    user_parts: Option<Vec<Part>>,
 }
 
 impl ContextBuilder {
@@ -159,6 +160,7 @@ impl ContextBuilder {
             context_files: Vec::new(),
             history: Vec::new(),
             user: None,
+            user_parts: None,
         }
     }
 
@@ -206,6 +208,15 @@ impl ContextBuilder {
         self
     }
 
+    /// Set this turn's user message as a list of parts in call order. The
+    /// caller owns validation; an empty list is passed through verbatim.
+    /// When set, it takes precedence over [`Self::with_user_prompt`], so a
+    /// text-only caller can keep using the prompt path unchanged.
+    pub fn with_user_parts(mut self, parts: Vec<Part>) -> Self {
+        self.user_parts = Some(parts);
+        self
+    }
+
     /// Assemble the turn's context. Errors when no user content is set.
     ///
     /// Semantics (aligned with the CLI's former `messages_for_prompt`):
@@ -214,12 +225,25 @@ impl ContextBuilder {
     ///   for whatever was supplied. It is returned separately and never enters
     ///   the message list (ADR-0012 D3).
     /// - The message list is the supplied history followed by exactly one
-    ///   `Role::User` message: the caller's prompt text, or a skill trigger it
-    ///   rendered itself.
+    ///   `Role::User` message: the caller's parts, prompt text, or a skill
+    ///   trigger it rendered itself.
     pub fn build(self) -> Result<Context, String> {
-        let user = self
-            .user
-            .ok_or_else(|| "no user message set: call with_user_prompt".to_string())?;
+        // The parts path stages one `user` message verbatim; the prompt path
+        // keeps `AgentMessage::text` byte-for-byte. Neither path reads the
+        // other's input when only one was supplied.
+        let prompt = match self.user_parts {
+            Some(parts) => AgentMessage::llm(Message {
+                role: Role::User,
+                parts,
+                tool_calls: Vec::new(),
+                tool_call_id: None,
+            }),
+            None => AgentMessage::text(
+                Role::User,
+                self.user
+                    .ok_or_else(|| "no user message set: call with_user_prompt".to_string())?,
+            ),
+        };
         let system = Message::text(
             Role::System,
             build_system_prompt(
@@ -230,7 +254,7 @@ impl ContextBuilder {
             ),
         );
         let mut messages = inject_compaction(self.history);
-        messages.push(AgentMessage::text(Role::User, user));
+        messages.push(prompt);
         Ok(Context { system, messages })
     }
 }
@@ -313,6 +337,31 @@ mod tests {
         assert_eq!(context.messages[0].role(), &Role::Assistant);
         assert_eq!(context.messages[0].text_content(), "earlier");
         assert_eq!(context.messages[1].text_content(), "again");
+    }
+
+    #[test]
+    fn with_user_parts_stages_parts_verbatim_and_takes_precedence() {
+        let parts = vec![
+            Part::Text {
+                text: "look".into(),
+            },
+            Part::image("data:image/png;base64,AAA"),
+        ];
+        let context = ContextBuilder::new()
+            .with_user_prompt("ignored")
+            .with_user_parts(parts.clone())
+            .build()
+            .unwrap();
+        assert_eq!(context.messages.len(), 1);
+        assert_eq!(context.messages[0].role(), &Role::User);
+        match &context.messages[0] {
+            AgentMessage::Llm(message) => {
+                assert_eq!(message.parts, parts);
+                assert!(message.tool_calls.is_empty());
+                assert_eq!(message.tool_call_id, None);
+            }
+            other => panic!("expected an LLM user message, got {other:?}"),
+        }
     }
 
     // --- compaction checkpoint injection ----------------------------------

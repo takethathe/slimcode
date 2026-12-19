@@ -60,6 +60,13 @@ cargo workspace，八个 crate，唯一二进制 `slimcode`：
 `Delta` / `FinishReason` / `CancelToken`（`llm` 模块）与 `TokenUsage` / wire 模型（`wire` 模块）。
 `BailianProvider`（`provider` 模块）实现 `Provider` seam，栈与 serde 容忍清单自 ticket 01/02/05：
 
+- **消息内容 Part**（ADR-0035）：`Part` 有两个变体——`Text { text }` 与 `Image { data_url }`（base64
+  data URL，原样存取、不校验 mime/base64、不引入编码依赖）。`Message.parts` 按调用顺序保序，一条
+  user 消息可混排文本与图片；`text_content()` 只取文本 part，图片不计入文本 token，压缩估算 /
+  title 推断 / context marker 扫描看到的文本与旧版一致。`Part` 由 SDK 与 `Message` / `Role` /
+  `AgentMessage` 一同重导出，宿主只依赖 `slimcode-sdk` 即可构造 part 列表；
+
+
 - **HTTP**：`reqwest 0.13` blocking（features `json` + `blocking` + `rustls`，`default-features=false`）。
   `Provider` trait 是同步 seam，真实阻塞边界收在 provider 内部，不引入 tokio；ticket 02 文档中 `stream` feature
   仅 async 路径需要。响应体按 chunk **增量**读取并**增量**解析（ADR-0019：`read_stream_interruptibly` 每块检查
@@ -81,6 +88,13 @@ cargo workspace，八个 crate，唯一二进制 `slimcode`：
   缓存的客户端完全一致。`message_to_wire(m, cache)` 处理单条，公开的 `messages_to_wire(msgs, cache)`
   负责尾部扫描并 mark 最后一条可缓存消息；assistant 工具调用空 content、tool 必带 content、空文本省略
   等既有语义不变；工具定义不加 mark（`cache_control` 只加在 content）；
+  **多模态扩展**（ADR-0035）：wire mapper 遍历 `parts` 生成块——text part 出 `text` 块、image part 出
+  `image_url` 块；只有 user 消息发图片块，其他 role 的 image part 在 wire 边界丢弃（领域模型不校验）。
+  含图片的消息无论缓存开关一律数组形态（字符串无法承载图片），纯文本消息两种模式字节不变。缓存开启时
+  mark 打在被标记消息的**最后一个 content 块**（text 或 image 均可，统一规则不分末块类型）；
+  `is_cache_markable` 从「非空文本」放宽为「有文本 part，或 user 消息带 image part」，使纯图片消息
+  也能作为缓存前缀终点。marker 只在 Bailian wire 映射内部生成，不出现在 `Part` / `Message` /
+  `AgentMessage` / `AgentSessionOptions` 或任何 SDK 事件上；
 - **usage 缓存统计**（llm-cache）：`TokenUsage` 新增可选嵌套 `prompt_tokens_details`
   （`cached_tokens` / `cache_creation_input_tokens`，缺省视为 0；整块缺省为 None），
   访问器 `cached_tokens()` / `cache_creation_tokens()` 缺省返回 0；`accumulate_usage` 把两个缓存字段
@@ -124,7 +138,10 @@ cargo workspace，八个 crate，唯一二进制 `slimcode`：
 ### crates/core 会话模型（`session`，ADR-0012）
 
 两层消息模型（ADR-0012 D1/D2）：`slimcode-ai` 拥有 wire `Message`（role + parts + tool_calls +
-tool_call_id，已不含日志专用字段），`core` 拥有会话单元 `AgentMessage` 与唯一转换：
+tool_call_id，已不含日志专用字段），`core` 拥有会话单元 `AgentMessage` 与唯一转换。`parts` 的元素
+是 `Part`（ADR-0035）：`Text { text }` 或 `Image { data_url }`，按调用顺序保序；`AgentMessage` 的
+`text_content()` 只取文本 part，因此图片对压缩估算 / hook 可见文本 / context marker 扫描透明。
+image part 只在 user 消息上过 wire，其他 role 的 image part 在 wire mapper 处丢弃：
 
 - `AgentMessage` 是 serde-tagged enum（`llm` 与 `compact_summary` 两个变体）：
   `AgentMessage::to_llm(&self) -> Option<ai::Message>` 是唯一转换，LLM 变体返回其消息，
@@ -290,6 +307,15 @@ provider config seam 见 ADR-0016，扩展 seam 见下文「可移植 Engine 与
   `event_stream(&self)` 订阅 bus 并转发为 `EventStream`（实现 `futures_core::Stream`，drop 时 unsubscribe）。
   operand 仍是同步 trait，异步宿主用宿主侧 `block_on` shim 在专用线程过桥。只依赖 `futures-*`，
   **core/app/sdk 不引 tokio**（由 `architecture.rs::engine_layers_declare_no_tokio` 断言）。GUI/FFI 继续走同步面。
+
+### crates/sdk 多模态 chat 入口（ADR-0035）
+
+`AgentSession::chat(parts: Vec<Part>)` 用一组 part 开一个回合，role 固定为 `user`：没有 role 参数、
+也没有消息列表重载，多轮对话仍由 session 负责。`prompt` 退化为「造一个 text part 再调 `chat`」的薄封装，
+两者共用同一条回合管线（staged user message、hooks、事件流、Session log、single-flight guard），行为不漂移。
+空 part 列表在取 turn 锁前拒绝；只含空文本的列表同样拒绝，但含至少一个 image part 的列表即使文本为空也合法。
+`Part` 与 `Message` / `Role` / `AgentMessage` 一同从 SDK 重导出，宿主只依赖 `slimcode-sdk` 即可构造 part 列表。
+异步门面 `chat_async` 提供同一 part 入口，同步与异步面一致；`prompt_async(text)` 只是「造一个 text part 再调 `chat_async`」的薄封装。FFI / GUI 不受影响，仍按文本消费，图片被自然忽略。
 
 ### crates/sdk 会话选项与逐迭代策略（ADR-0034）
 
@@ -1116,7 +1142,8 @@ gui/
   `rm -f /tmp/slimcode-gui-dev/shot.png /tmp/slimcode-gui-dev/shot.error; touch /tmp/slimcode-gui-dev/trigger`，
   然后等 `shot.png` 出现（存在即成功，`shot.error` 即失败）。这段代码在 release 构建与非 macOS 上完全不存在
   （`cfg(all(debug_assertions, target_os = "macos"))`）；前端与 agent 的工具面都碰不到它 —— 图是给开发
-  harness 看的，slimcode 的 wire 消息只有文本 part（`slimcode-ai` 的 `Part::Text`），模型看不到图。
+  harness 看的，devshot 抓的是宿主侧 GUI 画面；SDK 的 `chat` 入口已支持经 `Part::Image` 传图（ADR-0035），
+  但 GUI 前端与 FFI 消费面仍是文本，不渲染图片。
   注：objc2 那几个依赖无法同样按 `debug_assertions` 门控（Cargo 的 `target.'cfg(..)'.dependencies` 不接受该
   值），所以 macOS release 构建仍会编译这些绑定，只是模块被 dead-strip。
 - **规格**：`.scratch/gui/spec.md`（Tauri command 面、wire 事件表、验收标准）；`.scratch/gui-cards/spec.md`（Card view：catalog/registry、SpecStream op 双端 apply、kind 词表与 LRU 上限、事件表、失败语义）。

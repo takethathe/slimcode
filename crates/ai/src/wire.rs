@@ -13,7 +13,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::llm::{Delta, FinishReason, ToolSpec};
-use crate::message::{Message, Role};
+use crate::message::{Message, Part, Role};
 
 // ---------------------------------------------------------------------------
 // Response (streaming chunks)
@@ -246,6 +246,11 @@ pub enum WireContent {
     /// `cache_control`). Emitted for every non-empty-text message when caching
     /// is on; the `cache_control` field is present only on marked blocks.
     Blocks(Vec<WireContentBlock>),
+    /// Array-form content carrying image blocks, built by walking a user
+    /// message's parts in order. Used in both cache modes: a string cannot
+    /// carry an image. Text blocks reuse [`WireContentBlock`], so their bytes
+    /// are identical to the text-only form.
+    Multimodal(Vec<WireMultimodalBlock>),
 }
 
 /// A text content block. `cache_control` — the explicit-cache marker — is
@@ -260,6 +265,49 @@ pub struct WireContentBlock {
     pub text: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cache_control: Option<WireCacheControl>,
+}
+
+/// One block of an image-bearing message's array-form content. Text blocks
+/// reuse [`WireContentBlock`] verbatim; image blocks carry an `image_url`
+/// object. `serde(untagged)` flattens either shape into the parent array.
+#[derive(Serialize, Clone, Debug, PartialEq, Eq)]
+#[serde(untagged)]
+pub enum WireMultimodalBlock {
+    /// A text part, serialized exactly as in text-only array content.
+    Text(WireContentBlock),
+    /// An image part, serialized as `{"type":"image_url","image_url":{...}}`.
+    ImageUrl(WireImageUrlBlock),
+}
+
+impl WireMultimodalBlock {
+    /// Put the explicit-cache marker on this block, whichever kind it is.
+    /// The caller applies this to the message's last block under one rule, so
+    /// the final block's type never needs a branch at the call site.
+    fn set_cache_control(&mut self, marker: WireCacheControl) {
+        match self {
+            WireMultimodalBlock::Text(block) => block.cache_control = Some(marker),
+            WireMultimodalBlock::ImageUrl(block) => block.cache_control = Some(marker),
+        }
+    }
+}
+
+/// An `image_url` content block: the data URL travels in the nested `url`
+/// field Bailian expects. `cache_control` is omitted unless this is the
+/// message's last block and caching is on (ADR-0035 D4).
+#[derive(Serialize, Clone, Debug, PartialEq, Eq)]
+pub struct WireImageUrlBlock {
+    #[serde(rename = "type")]
+    pub kind: &'static str,
+    pub image_url: WireImageUrl,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cache_control: Option<WireCacheControl>,
+}
+
+/// The `image_url` object inside an image block. The URL is the Image part's
+/// data URL verbatim; the provider owns payload acceptance.
+#[derive(Serialize, Clone, Debug, PartialEq, Eq)]
+pub struct WireImageUrl {
+    pub url: String,
 }
 
 /// The explicit-cache marker (`{"type": "ephemeral"}`).
@@ -321,11 +369,12 @@ pub fn role_to_wire(role: &Role) -> &'static str {
     }
 }
 
-/// Map one agent message to the wire shape. With `cache` on, every message
-/// carrying non-empty text serializes as a one-block array so the prefix bytes
-/// stay stable across turns; the system message's block always carries
-/// `cache_control` (Bailian only accepts the marker on array-form content, and
-/// its explicit cache matches by content block).
+/// Map one agent message to the wire shape. With `cache` on, every text-only
+/// message carrying non-empty text serializes as a one-block array so the
+/// prefix bytes stay stable across turns; the system message's block always
+/// carries `cache_control` (Bailian only accepts the marker on array-form
+/// content, and its explicit cache matches by content block). An image-bearing
+/// user message is always array-form content.
 ///
 /// Prefer [`messages_to_wire`] for a full conversation: this single-message
 /// mapper never marks a conversation message as the last one.
@@ -333,27 +382,33 @@ pub fn message_to_wire(m: &Message, cache: bool) -> WireMessage<'_> {
     message_to_wire_inner(m, cache, false)
 }
 
-/// Whether a conversation message can carry a cache mark, mirroring pi's
-/// `addCacheControlToTextContent`: the message's wire text must be non-empty.
-/// Tool-call assistant messages (empty content on the wire), empty tool
-/// results and any other empty text are skipped, so the tail scan walks past
-/// them to the last cache-able message. Tool messages are only cache-able
-/// when their result text is non-empty.
+/// Whether a message emits image blocks on the wire: only a user message may
+/// carry an image part. Shared by the mapper and the cache-markable predicate
+/// so the two never drift on which messages are multimodal (ADR-0035 D3/D4).
+fn emits_wire_image(m: &Message) -> bool {
+    role_to_wire(&m.role) == "user" && m.parts.iter().any(|p| matches!(p, Part::Image { .. }))
+}
+
+/// Whether a conversation message can carry a cache mark: it has text, or it
+/// is a user message with an image part (a pure-image message can therefore
+/// be the prefix endpoint). Tool-call assistant messages (empty content on
+/// the wire), empty tool results and any other empty-text non-image messages
+/// are skipped, so the tail scan walks past them to the last cache-able one.
 fn is_cache_markable(m: &Message) -> bool {
     let role = role_to_wire(&m.role);
     if role == "system" || (role == "assistant" && !m.tool_calls.is_empty()) {
         return false;
     }
-    !m.text_content().is_empty()
+    !m.text_content().is_empty() || emits_wire_image(m)
 }
 
 /// Map an agent message list to the wire shape (pi's
 /// `addCacheControlToLastConversationMessage` pattern, adapted for Bailian):
 /// with `cache` on, the system message and the **last** cache-able
-/// conversation message (a user/assistant/tool message whose wire text is
-/// non-empty) both serialize as one-block arrays carrying `cache_control`, so
-/// the stable system prefix and the full conversation prefix are cached by
-/// the endpoint; the tail scan skips empty-text messages (tool-call assistant
+/// conversation message (one holding text, or a user message with an image
+/// part) both carry `cache_control` on their last content block, so the stable
+/// system prefix and the full conversation prefix are cached by the endpoint;
+/// the tail scan skips empty-text non-image messages (tool-call assistant
 /// messages, empty tool results) and walks to the first cache-able one. Tool
 /// definitions carry no mark (existing decision: `cache_control` only on
 /// content — tools ride the system prefix). With `cache` off no message
@@ -376,19 +431,29 @@ pub fn messages_to_wire(messages: &[Message], cache: bool) -> Vec<WireMessage<'_
 /// last cache-able message — the caller (the tail scan) decides which one
 /// that is, so the scan result always matches the wire output.
 ///
-/// With `cache` on, every message that carries non-empty text serializes its
-/// content as a one-block array (Bailian's explicit cache compares messages
-/// as content blocks, and a message whose form changed between turns — e.g.
-/// from marked array to plain string — breaks the prefix match); the system
-/// message and the last cache-able conversation message additionally carry
-/// `cache_control`, a comparison-exempt marker. Empty-text messages keep the
-/// pre-cache shapes (omitted content, empty string for tool-call assistant
-/// messages and empty tool results), and with `cache` off the bytes are
-/// identical to the pre-cache client.
+/// With `cache` on, every text-only message that carries non-empty text
+/// serializes its content as a one-block array (Bailian's explicit cache
+/// compares messages as content blocks, and a message whose form changed
+/// between turns — e.g. from marked array to plain string — breaks the prefix
+/// match); the system message and the last cache-able conversation message
+/// additionally carry `cache_control`, a comparison-exempt marker placed on
+/// their last content block. An image-bearing user message is always an array
+/// and gets the marker on its last block when marked. Empty-text non-image
+/// messages keep the pre-cache shapes (omitted content, empty string for
+/// tool-call assistant messages and empty tool results), and with `cache` off
+/// the bytes are identical to the pre-cache client.
 fn message_to_wire_inner(m: &Message, cache: bool, mark_last: bool) -> WireMessage<'_> {
     let role = role_to_wire(&m.role);
     let text = m.text_content();
     let has_tool_calls = !m.tool_calls.is_empty();
+    // Only user messages may emit images: Bailian requires tool content to be
+    // a string, and system/assistant images are outside the wire contract.
+    // Every other role keeps its existing text-only path unchanged.
+    let has_wire_image = emits_wire_image(m);
+    // The system prefix is always marked; the last cache-able conversation
+    // message is marked via `mark_last`. Gated by `cache` so the cache-off
+    // path stays byte-identical, and shared by the text and multimodal forms.
+    let mark = cache && (role == "system" || mark_last);
     let content = if role == "assistant" && has_tool_calls {
         // Tool-call assistant messages carry an empty content on the wire.
         Some(WireContent::Text(String::new()))
@@ -396,12 +461,39 @@ fn message_to_wire_inner(m: &Message, cache: bool, mark_last: bool) -> WireMessa
         // Tool messages must carry content on the wire; an empty result still
         // sends an empty string rather than omitting the field (400 risk).
         Some(WireContent::Text(String::new()))
+    } else if has_wire_image {
+        // A string cannot carry an image, so walking the parts yields array
+        // form in both cache modes. Text parts reuse the exact text block
+        // shape; image parts supply the nested data URL. When this message is
+        // the cache endpoint, the marker goes on the last block under one
+        // rule, whatever that block's kind (ADR-0035 D4).
+        let mut blocks: Vec<WireMultimodalBlock> = m
+            .parts
+            .iter()
+            .map(|part| match part {
+                Part::Text { text } => WireMultimodalBlock::Text(WireContentBlock {
+                    kind: "text",
+                    text: text.clone(),
+                    cache_control: None,
+                }),
+                Part::Image { data_url } => WireMultimodalBlock::ImageUrl(WireImageUrlBlock {
+                    kind: "image_url",
+                    image_url: WireImageUrl {
+                        url: data_url.clone(),
+                    },
+                    cache_control: None,
+                }),
+            })
+            .collect();
+        if mark && let Some(last) = blocks.last_mut() {
+            last.set_cache_control(WireCacheControl { kind: "ephemeral" });
+        }
+        Some(WireContent::Multimodal(blocks))
     } else if text.is_empty() {
         None
     } else if cache {
         // Array form for every message that carries text (stable across
         // turns); only the marked ones carry `cache_control`.
-        let mark = role == "system" || mark_last;
         Some(WireContent::Blocks(vec![WireContentBlock {
             kind: "text",
             text,
@@ -625,7 +717,7 @@ pub fn parse_stream(body: &str) -> Result<ParsedStream, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::message::{Role, ToolCall};
+    use crate::message::{Part, Role, ToolCall};
 
     const TEXT_STREAM: &str = concat!(
         "data: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"m\",",
@@ -1354,6 +1446,337 @@ mod tests {
         assert_eq!(
             bytes,
             "{\"model\":\"qwen-plus\",\"messages\":[{\"role\":\"system\",\"content\":\"You are slimcode.\"},{\"role\":\"user\",\"content\":\"hello\"},{\"role\":\"assistant\",\"content\":\"hi there\"}],\"stream\":true,\"stream_options\":{\"include_usage\":true}}"
+        );
+    }
+
+    // --- multimodal content blocks (provider image ticket 03) -------------
+
+    #[test]
+    fn message_to_wire_user_mixed_parts_emits_ordered_block_array() {
+        // A user message's parts reach the provider in call order: text parts
+        // become `text` blocks, image parts become `image_url` blocks carrying
+        // their data URL. Array form is required even with cache off.
+        let mut m = Message::text(Role::User, "");
+        m.parts = vec![
+            crate::message::Part::Text {
+                text: "look".to_string(),
+            },
+            crate::message::Part::image("data:image/png;base64,AAA"),
+            crate::message::Part::Text {
+                text: "then explain".to_string(),
+            },
+        ];
+        let w = message_to_wire(&m, false);
+        let v = serde_json::to_value(&w).unwrap();
+        assert_eq!(
+            v["content"],
+            serde_json::json!([
+                {"type": "text", "text": "look"},
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAA"}},
+                {"type": "text", "text": "then explain"}
+            ])
+        );
+    }
+
+    #[test]
+    fn message_to_wire_user_pure_image_emits_image_only_array() {
+        // An image-only user message reaches the provider as an array holding
+        // just the `image_url` block, in both cache modes.
+        let m = Message {
+            role: Role::User,
+            parts: vec![crate::message::Part::image("data:image/png;base64,PURE")],
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+        };
+        for cache in [false, true] {
+            let v = serde_json::to_value(message_to_wire(&m, cache)).unwrap();
+            assert_eq!(
+                v["content"],
+                serde_json::json!([
+                    {"type": "image_url", "image_url": {"url": "data:image/png;base64,PURE"}}
+                ]),
+                "cache={cache}"
+            );
+            assert_eq!(v["role"], "user");
+        }
+    }
+
+    #[test]
+    fn message_to_wire_mixed_parts_are_array_in_both_cache_modes() {
+        // Array form is not tied to caching: an image-bearing message must be
+        // an array even with cache off, and stay an array with cache on.
+        let m = Message {
+            role: Role::User,
+            parts: vec![
+                crate::message::Part::Text {
+                    text: "describe".to_string(),
+                },
+                crate::message::Part::image("data:image/jpeg;base64,AAA"),
+            ],
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+        };
+        for cache in [false, true] {
+            let v = serde_json::to_value(message_to_wire(&m, cache)).unwrap();
+            assert_eq!(v["content"].as_array().unwrap().len(), 2, "cache={cache}");
+            assert_eq!(
+                v["content"][1]["image_url"]["url"],
+                "data:image/jpeg;base64,AAA"
+            );
+        }
+    }
+
+    #[test]
+    fn message_to_wire_drops_image_parts_on_non_user_roles() {
+        // An Image part on system/assistant/tool never reaches the wire; the
+        // message's other content keeps its exact pre-image shape.
+        let image = crate::message::Part::image("data:image/png;base64,DROP");
+
+        let mut system = Message::text(Role::System, "sys");
+        system.parts.push(image.clone());
+        assert_eq!(
+            serde_json::to_value(message_to_wire(&system, false)).unwrap()["content"],
+            serde_json::json!("sys")
+        );
+        assert_eq!(
+            serde_json::to_value(message_to_wire(&system, true)).unwrap()["content"],
+            serde_json::json!([{"type":"text","text":"sys","cache_control":{"type":"ephemeral"}}])
+        );
+
+        let mut assistant = Message::text(Role::Assistant, "answer");
+        assistant.parts.push(image.clone());
+        assert_eq!(
+            serde_json::to_value(message_to_wire(&assistant, false)).unwrap()["content"],
+            serde_json::json!("answer")
+        );
+        assert_eq!(
+            serde_json::to_value(message_to_wire(&assistant, true)).unwrap()["content"],
+            serde_json::json!([{"type":"text","text":"answer"}])
+        );
+
+        let mut tool = Message::tool_result("call_1", "{\"ok\":true}");
+        tool.parts.push(image);
+        let v = serde_json::to_value(message_to_wire(&tool, false)).unwrap();
+        assert_eq!(v["content"], serde_json::json!("{\"ok\":true}"));
+        assert_eq!(v["tool_call_id"], "call_1");
+        assert_eq!(
+            serde_json::to_value(message_to_wire(&tool, true)).unwrap()["content"],
+            serde_json::json!([{"type":"text","text":"{\"ok\":true}"}])
+        );
+    }
+
+    #[test]
+    fn message_to_wire_assistant_tool_call_with_image_keeps_empty_content() {
+        // Tool-call assistant messages keep their empty-content shape even if
+        // an Image part is present; neither the image nor content leaks out.
+        let mut m = Message::text(Role::Assistant, "");
+        m.parts
+            .push(crate::message::Part::image("data:image/png;base64,DROP"));
+        m.tool_calls = vec![ToolCall {
+            id: "call_1".to_string(),
+            name: "get_weather".to_string(),
+            arguments: "{}".to_string(),
+        }];
+        let v = serde_json::to_value(message_to_wire(&m, true)).unwrap();
+        assert_eq!(v["content"], serde_json::json!(""));
+        assert_eq!(v["tool_calls"][0]["id"], "call_1");
+    }
+
+    #[test]
+    fn message_to_wire_text_only_parts_keep_concatenated_shape() {
+        // Walking parts for images must not split a text-only message into
+        // several blocks: its wire bytes stay exactly as before.
+        let m = Message {
+            role: Role::User,
+            parts: vec![
+                crate::message::Part::Text {
+                    text: "a".to_string(),
+                },
+                crate::message::Part::Text {
+                    text: "b".to_string(),
+                },
+            ],
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+        };
+        assert_eq!(
+            serde_json::to_value(message_to_wire(&m, false)).unwrap()["content"],
+            serde_json::json!("ab")
+        );
+        assert_eq!(
+            serde_json::to_value(message_to_wire(&m, true)).unwrap()["content"],
+            serde_json::json!([{"type":"text","text":"ab"}])
+        );
+    }
+
+    // --- cache marker on the last content block (ticket 04) ---------------
+
+    /// A user message built from ordered parts (the shape `chat` produces).
+    fn user_with_parts(parts: Vec<Part>) -> Message {
+        Message {
+            role: Role::User,
+            parts,
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+        }
+    }
+
+    #[test]
+    fn messages_to_wire_marks_final_image_block_of_multimodal_message() {
+        // With caching on, the last cache-able message carries the marker on
+        // its LAST content block. Here that block is an image_url block; the
+        // preceding text block stays byte-identical to the unmarked form.
+        let msgs = vec![
+            Message::text(Role::System, "You are slimcode."),
+            user_with_parts(vec![
+                Part::Text {
+                    text: "look".to_string(),
+                },
+                Part::image("data:image/png;base64,AAA"),
+            ]),
+        ];
+        let wire = messages_to_wire(&msgs, true);
+        let v = serde_json::to_value(&wire[1]).unwrap();
+        let blocks = v["content"].as_array().expect("array content");
+        assert_eq!(blocks.len(), 2);
+        assert_eq!(blocks[0]["type"], "text");
+        assert!(blocks[0].get("cache_control").is_none());
+        assert_eq!(blocks[1]["type"], "image_url");
+        assert_eq!(blocks[1]["image_url"]["url"], "data:image/png;base64,AAA");
+        assert_eq!(blocks[1]["cache_control"]["type"], "ephemeral");
+    }
+
+    #[test]
+    fn messages_to_wire_pure_image_message_is_cache_endpoint() {
+        // A user message holding only an image has no text, yet it can still
+        // be the cache endpoint; the widened predicate keeps it markable and
+        // the tail scan still skips the empty tool result after it.
+        let msgs = vec![
+            Message::text(Role::System, "You are slimcode."),
+            user_with_parts(vec![Part::image("data:image/png;base64,PURE")]),
+            Message::tool_result("call_1", ""),
+        ];
+        let wire = messages_to_wire(&msgs, true);
+        let v = serde_json::to_value(&wire[1]).unwrap();
+        let blocks = v["content"].as_array().expect("array content");
+        assert_eq!(blocks.len(), 1);
+        assert_eq!(blocks[0]["type"], "image_url");
+        assert_eq!(blocks[0]["cache_control"]["type"], "ephemeral");
+        // The empty tool result stays unmarked and keeps its empty string.
+        assert_eq!(
+            serde_json::to_value(&wire[2]).unwrap()["content"],
+            serde_json::json!("")
+        );
+        // With caching off the same message has no marker.
+        let off = messages_to_wire(&msgs, false);
+        let off_v = serde_json::to_value(&off[1]).unwrap();
+        assert!(
+            off_v["content"][0].get("cache_control").is_none(),
+            "cache off must not mark"
+        );
+    }
+
+    #[test]
+    fn messages_to_wire_marks_final_text_block_of_multimodal_message() {
+        // The same one rule covers a text final block: the marker lands on the
+        // last block whatever its kind, never on an earlier block.
+        let msgs = vec![
+            Message::text(Role::System, "You are slimcode."),
+            user_with_parts(vec![
+                Part::image("data:image/png;base64,AAA"),
+                Part::Text {
+                    text: "explain".to_string(),
+                },
+            ]),
+        ];
+        let wire = messages_to_wire(&msgs, true);
+        let v = serde_json::to_value(&wire[1]).unwrap();
+        let blocks = v["content"].as_array().expect("array content");
+        assert_eq!(blocks.len(), 2);
+        assert_eq!(blocks[0]["type"], "image_url");
+        assert!(blocks[0].get("cache_control").is_none());
+        assert_eq!(blocks[1]["type"], "text");
+        assert_eq!(blocks[1]["text"], "explain");
+        assert_eq!(blocks[1]["cache_control"]["type"], "ephemeral");
+    }
+
+    #[test]
+    fn messages_to_wire_demoted_multimodal_message_loses_only_marker() {
+        // A message that stops being last changes by exactly one thing: the
+        // marker on its final block. Every other byte stays identical, so the
+        // cached prefix still matches (the marker is comparison-exempt).
+        let parts = || {
+            vec![
+                Part::Text {
+                    text: "look".to_string(),
+                },
+                Part::image("data:image/png;base64,AAA"),
+            ]
+        };
+        let marked_msgs = vec![Message::text(Role::System, "sys"), user_with_parts(parts())];
+        let demoted_msgs = vec![
+            Message::text(Role::System, "sys"),
+            user_with_parts(parts()),
+            Message::text(Role::Assistant, "answer"),
+        ];
+        let marked = messages_to_wire(&marked_msgs, true);
+        let demoted = messages_to_wire(&demoted_msgs, true);
+        let marked_v = serde_json::to_value(&marked[1]).unwrap();
+        let demoted_v = serde_json::to_value(&demoted[1]).unwrap();
+        let marked_blocks = marked_v["content"].as_array().unwrap();
+        let demoted_blocks = demoted_v["content"].as_array().unwrap();
+        assert_eq!(marked_blocks.len(), demoted_blocks.len());
+        assert_eq!(
+            marked_blocks.last().unwrap()["cache_control"]["type"],
+            "ephemeral"
+        );
+        for i in 0..marked_blocks.len() {
+            let mut stripped = marked_blocks[i].clone();
+            if let Some(obj) = stripped.as_object_mut() {
+                obj.remove("cache_control");
+            }
+            assert_eq!(
+                stripped, demoted_blocks[i],
+                "block {i} differs beyond the marker"
+            );
+        }
+    }
+
+    #[test]
+    fn image_bearing_request_bytes_locked_with_marker_on_last_block() {
+        // Lock the full provider body: the marker sits on the final image
+        // block with the same `{"type":"ephemeral"}` payload as text blocks.
+        let msgs = vec![
+            Message::text(Role::System, "sys"),
+            user_with_parts(vec![
+                Part::Text {
+                    text: "look".to_string(),
+                },
+                Part::image("data:image/png;base64,AAA"),
+            ]),
+        ];
+        let bytes =
+            serde_json::to_string(&wire_request(messages_to_wire(&msgs, true), None)).unwrap();
+        assert_eq!(
+            bytes,
+            "{\"model\":\"qwen-plus\",\"messages\":[{\"role\":\"system\",\"content\":[{\"type\":\"text\",\"text\":\"sys\",\"cache_control\":{\"type\":\"ephemeral\"}}]},{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"look\"},{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:image/png;base64,AAA\"},\"cache_control\":{\"type\":\"ephemeral\"}}]}],\"stream\":true,\"stream_options\":{\"include_usage\":true}}"
+        );
+    }
+
+    #[test]
+    fn message_with_image_has_no_cache_field_on_domain_model() {
+        // The cache marker is a provider-internal wire concern: it must not
+        // appear on the domain Message or any Part (ADR-0035 D4).
+        let m = user_with_parts(vec![
+            Part::Text {
+                text: "look".to_string(),
+            },
+            Part::image("data:image/png;base64,AAA"),
+        ]);
+        let json = serde_json::to_string(&m).unwrap();
+        assert!(
+            !json.contains("cache"),
+            "domain message leaked a cache field: {json}"
         );
     }
 

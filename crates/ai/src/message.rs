@@ -2,8 +2,10 @@
 //!
 //! Shape locked by `.scratch/slimcode-v1` ticket 04:
 //! - `Message { role, parts: Vec<Part>, tool_calls, tool_call_id }`
-//! - `Part = Text { text }` (parts abstraction; Text is the v1 default/only kind),
-//!   serialized as `{"type":"text","text":"..."}` (pi TextPart shape).
+//! - `Part = Text { text } | Image { data_url }` (parts abstraction, kept in
+//!   call order), serialized with a `type` tag, e.g.
+//!   `{"type":"text","text":"..."}` (pi TextPart shape) and
+//!   `{"type":"image","data_url":"..."}`.
 //! - `ToolCall { id, name, arguments }` — `arguments` keeps the raw JSON string
 //!   the model emitted; it is parsed only at execution time.
 //!
@@ -25,12 +27,25 @@ pub enum Role {
     Tool,
 }
 
-/// One content part of a message. v1 only has `Text`; the parts abstraction
-/// leaves room for image/tool parts later without changing the message shape.
+/// One content part of a message, kept in call order. An `Image` part carries
+/// a base64 data URL verbatim: mime/base64 validation and byte encoding belong
+/// to the host and the provider, not to this wire-shape layer (ADR-0035 D1).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Part {
     Text { text: String },
+    Image { data_url: String },
+}
+
+impl Part {
+    /// Build an Image part from a data URL string, stored verbatim. No mime or
+    /// base64 validation and no byte-to-data-URL encoding happen here
+    /// (ADR-0035 D1).
+    pub fn image(data_url: impl Into<String>) -> Self {
+        Self::Image {
+            data_url: data_url.into(),
+        }
+    }
 }
 
 /// A model-emitted tool invocation (assistant messages only).
@@ -84,6 +99,7 @@ impl Message {
             .iter()
             .map(|p| match p {
                 Part::Text { text } => text.as_str(),
+                Part::Image { .. } => "",
             })
             .collect()
     }
@@ -161,5 +177,97 @@ mod tests {
         let m: Message = serde_json::from_str(legacy).unwrap();
         assert_eq!(m.role, Role::Assistant);
         assert_eq!(m.text_content(), "x");
+    }
+
+    #[test]
+    fn text_content_ignores_image_parts() {
+        let m = Message {
+            role: Role::User,
+            parts: vec![
+                Part::Text {
+                    text: "before".into(),
+                },
+                Part::Image {
+                    data_url: "data:image/png;base64,AAA".into(),
+                },
+                Part::Text {
+                    text: "after".into(),
+                },
+            ],
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+        };
+        assert_eq!(m.text_content(), "beforeafter");
+    }
+
+    #[test]
+    fn image_part_constructor_stores_data_url_verbatim() {
+        // Any string-like value is accepted; empty/malformed URLs are stored
+        // unchanged, since payload acceptance is the provider's concern.
+        let url = String::from("data:image/png;base64,not-checked");
+        assert_eq!(Part::image(url.clone()), Part::Image { data_url: url });
+        assert_eq!(
+            Part::image(""),
+            Part::Image {
+                data_url: String::new()
+            }
+        );
+    }
+
+    #[test]
+    fn image_part_serializes_with_type_tag() {
+        let m = Message {
+            role: Role::User,
+            parts: vec![Part::image("data:image/png;base64,AAA")],
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+        };
+        let v: serde_json::Value = serde_json::to_value(&m).unwrap();
+        assert_eq!(
+            v["parts"][0],
+            serde_json::json!({"type": "image", "data_url": "data:image/png;base64,AAA"})
+        );
+    }
+
+    #[test]
+    fn mixed_parts_round_trip_in_call_order() {
+        let m = Message {
+            role: Role::User,
+            parts: vec![
+                Part::Text {
+                    text: "look".into(),
+                },
+                Part::image("data:image/png;base64,AAA"),
+                Part::Text {
+                    text: "then explain".into(),
+                },
+            ],
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+        };
+        let json = serde_json::to_string(&m).unwrap();
+        let back: Message = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, m);
+        assert_eq!(back.parts.len(), 3);
+        assert_eq!(back.text_content(), "lookthen explain");
+    }
+
+    #[test]
+    fn logged_text_only_message_still_deserializes() {
+        // A session log written before Image parts existed stays parseable.
+        let logged = r#"{"role":"user","parts":[{"type":"text","text":"hello"},{"type":"text","text":" world"}]}"#;
+        let m: Message = serde_json::from_str(logged).unwrap();
+        assert_eq!(
+            m.parts,
+            vec![
+                Part::Text {
+                    text: "hello".into()
+                },
+                Part::Text {
+                    text: " world".into()
+                },
+            ]
+        );
+        assert_eq!(m.text_content(), "hello world");
     }
 }

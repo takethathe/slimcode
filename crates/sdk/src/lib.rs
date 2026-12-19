@@ -66,10 +66,10 @@ pub use slimcode_app::skills::Skill;
 pub use slimcode_app::{
     AbortReason, AfterChat, AfterChatHook, AfterTool, AfterToolHook, AfterTurn, AfterTurnHook,
     AgentMessage, BailianProvider, BeforeStop, CancelToken, Delta, Engine, Extensions,
-    FinishReason, FollowUpQueue, GateHook, HookAction, Message, MessageStopReason, PhaseHooks,
-    PostIteration, PreChat, PreTool, PreToolHook, PreTurn, Preset, Provider, ProviderConfig,
-    ProviderSettingsPatch, Role, RunConfig, RunSpec, RunState, Session, StopReason, TokenUsage,
-    Tool, ToolDecision, ToolHookAction, ToolSpec, Tracer, UserMessageQueue,
+    FinishReason, FollowUpQueue, GateHook, HookAction, Message, MessageStopReason, Part,
+    PhaseHooks, PostIteration, PreChat, PreTool, PreToolHook, PreTurn, Preset, Provider,
+    ProviderConfig, ProviderSettingsPatch, Role, RunConfig, RunSpec, RunState, Session, StopReason,
+    TokenUsage, Tool, ToolDecision, ToolHookAction, ToolSpec, Tracer, UserMessageQueue,
     drain_user_messages_before_stop, drain_user_messages_pre_chat, ensure_finite_temperature,
     follow_up_when_stopped,
 };
@@ -836,7 +836,38 @@ struct TurnOutcome {
     compacted: Option<(usize, usize)>,
 }
 
+/// Concatenated text of the parts; Image parts contribute no text, matching
+/// [`Message::text_content`]. Used only for pre-turn empty-text validation;
+/// the parts themselves reach history and the provider unchanged (ADR-0035).
+fn parts_text(parts: &[Part]) -> String {
+    parts
+        .iter()
+        .map(|part| match part {
+            Part::Text { text } => text.as_str(),
+            Part::Image { .. } => "",
+        })
+        .collect()
+}
+
 impl AgentSession {
+    /// Run one whole agent turn from a list of content parts, returning the
+    /// stop reason. The parts enter as one `user` message, in call order.
+    ///
+    /// Synchronous and single-flight: runs on the calling thread, drives the
+    /// code preset hooks plus the steering adapters through the public turn
+    /// seam ([`slimcode_app::engine::Engine`]) and
+    /// mirrors the CLI's turn orchestration (prompt recording, title
+    /// inference, best-effort persistence, closing messages on failure /
+    /// cancellation). There is no role parameter and no message-list overload:
+    /// multi-turn conversation stays the session's responsibility. An empty
+    /// part list, or a list holding only empty text, is rejected before a turn
+    /// lock is taken; a list with at least one image part is valid even when
+    /// its text is empty. A concurrent `chat` / [`Self::prompt`] or
+    /// [`Self::compact_now`] errors with `"a turn is already running"`.
+    pub fn chat(&self, parts: Vec<Part>) -> Result<StopReason, String> {
+        self.prompt_inner(parts, None)
+    }
+
     /// Run one whole agent turn for `text`, returning the stop reason.
     ///
     /// Synchronous and single-flight: runs on the calling thread, drives the
@@ -849,7 +880,9 @@ impl AgentSession {
     /// prompts are rejected. A concurrent `prompt` or [`Self::compact_now`]
     /// errors with `"a turn is already running"`.
     pub fn prompt(&self, text: &str) -> Result<StopReason, String> {
-        self.prompt_inner(text, None)
+        self.chat(vec![Part::Text {
+            text: text.to_string(),
+        }])
     }
 
     /// Run one turn with a system prompt that replaces the session's base for
@@ -864,15 +897,25 @@ impl AgentSession {
         if !self.system_prompt_exact {
             return Err("a per-turn system override requires exact system mode".to_string());
         }
-        self.prompt_inner(text, Some(system))
+        self.prompt_inner(
+            vec![Part::Text {
+                text: text.to_string(),
+            }],
+            Some(system),
+        )
     }
 
     fn prompt_inner(
         &self,
-        text: &str,
+        parts: Vec<Part>,
         system_override: Option<&str>,
     ) -> Result<StopReason, String> {
-        if text.trim().is_empty() {
+        if parts.is_empty() {
+            return Err("parts must not be empty".to_string());
+        }
+        let has_image = parts.iter().any(|part| matches!(part, Part::Image { .. }));
+        let has_text = !parts_text(&parts).trim().is_empty();
+        if !has_image && !has_text {
             return Err("prompt text must not be empty".to_string());
         }
         // Take the turn state out of the lock so the whole turn runs without
@@ -896,7 +939,7 @@ impl AgentSession {
         let cancel = self.cancel.clone();
         drop(inner);
 
-        let outcome = self.run_turn(provider, tools, session, cancel, text, system_override);
+        let outcome = self.run_turn(provider, tools, session, cancel, parts, system_override);
         // The turn is over on every outcome — `Completed`, `Cancelled` or a
         // provider error — so whatever steering never reached a provider request
         // is stale with respect to it (ADR-0033 D7). Push it, in order, into the
@@ -951,9 +994,12 @@ impl AgentSession {
         tools: Vec<Tool>,
         mut session: Session,
         cancel: CancelToken,
-        text: &str,
+        parts: Vec<Part>,
         system_override: Option<&str>,
     ) -> TurnOutcome {
+        // The part-based builder stages the user message verbatim; title
+        // inference and compaction sizing still see only its text, since
+        // Image parts contribute no text (ADR-0035 Consequences).
         let title_was_none = session.title.is_none();
         let mut builder = ContextBuilder::new();
         if let Some(system) = system_override.or(self.system_prompt.as_deref()) {
@@ -969,7 +1015,7 @@ impl AgentSession {
         }
         let context = match builder
             .with_history(session.messages.clone())
-            .with_user_prompt(text)
+            .with_user_parts(parts)
             .build()
         {
             Ok(context) => context,
