@@ -23,11 +23,9 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Mutex;
 
-use slimcode_ai::TokenUsage;
-use slimcode_app::render::{DisplayItem, Renderer, usage_summary};
-use slimcode_app::skills::{Skill, parse_skill_block, skill_for_read_args};
-use slimcode_core::agent::StopReason;
-use slimcode_core::session::{AgentMessage, Role};
+use slimcode_sdk::render::usage_summary;
+use slimcode_sdk::skills::{Skill, parse_skill_block, skill_for_read_args};
+use slimcode_sdk::{AgentMessage, DisplayItem, Renderer, Role, StopReason, TokenUsage};
 use slimcode_tui::footer::{ContextUsage, FooterUsage};
 use slimcode_tui::render::{RenderItem, TodoRow, TodoTone};
 
@@ -36,9 +34,9 @@ use slimcode_tui::render::{RenderItem, TodoRow, TodoTone};
 /// tone; clipping, counting and the markers themselves belong to the
 /// projection (ADR-0014 D1/D2, ADR-0032 D6).
 pub fn todo_rows(messages: &[AgentMessage]) -> (Vec<TodoRow>, usize, usize) {
-    use slimcode_app::todo::TodoStatus;
+    use slimcode_sdk::todo::TodoStatus;
 
-    let projection = slimcode_app::todo::project(messages);
+    let projection = slimcode_sdk::todo::project(messages);
     let rows = projection
         .rows
         .into_iter()
@@ -222,8 +220,8 @@ pub fn to_footer_usage(usage: &TokenUsage) -> FooterUsage {
 /// trigger does — the same estimator and the same window, so the footer's
 /// percentage and the auto-compact trigger always agree (ticket 04).
 pub fn to_context_usage(messages: &[AgentMessage]) -> ContextUsage {
-    let window = slimcode_app::compaction::estimated_context_window() as u64;
-    let total = slimcode_app::compaction::estimate_total_tokens(messages) as u64;
+    let window = slimcode_sdk::compaction::estimated_context_window() as u64;
+    let total = slimcode_sdk::compaction::estimate_total_tokens(messages) as u64;
     let percent = if window == 0 {
         0.0
     } else {
@@ -254,7 +252,7 @@ struct AdapterState {
 }
 
 /// The CLI's TUI adapter (ADR-0014 D2): a `Send + Sync` state object that
-/// turns the SDK's [`DisplayItem`](slimcode_app::render::DisplayItem)s into the
+/// turns the SDK's [`DisplayItem`](slimcode_sdk::DisplayItem)s into the
 /// items the TUI applies, and keeps its own view of the live session so a
 /// usage item can carry the footer's context estimate.
 ///
@@ -607,13 +605,28 @@ fn render_structural(item: &DisplayItem) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use slimcode_ai::TokenUsage;
-    use slimcode_app::render::map_event;
-    use slimcode_app::skills::SkillScope;
-    use slimcode_app::testutil::unique_temp_dir;
-    use slimcode_core::agent::{AgentEvent, Delta, FinishReason};
-    use slimcode_core::session::{Message, ToolCall};
+    use crate::testutil::unique_temp_dir;
+    use slimcode_sdk::render::map_event;
+    use slimcode_sdk::skills::SkillScope;
+    use slimcode_sdk::{AgentEvent, Delta, FinishReason};
+    use slimcode_sdk::{Message, ToolCall};
     use std::sync::{Arc, Mutex};
+
+    /// Build a usage fixture from the SDK's public `TokenUsage` type. The
+    /// nested cache-detail shape is decoded from the same wire JSON the
+    /// provider uses, so the test names no internal crate.
+    fn usage_with_cache(prompt: u64, completion: u64, cached: u64, creation: u64) -> TokenUsage {
+        serde_json::from_value(serde_json::json!({
+            "prompt_tokens": prompt,
+            "completion_tokens": completion,
+            "total_tokens": prompt + completion,
+            "prompt_tokens_details": {
+                "cached_tokens": cached,
+                "cache_creation_input_tokens": creation,
+            }
+        }))
+        .expect("cache usage fixture")
+    }
 
     /// A `Write` into a shared buffer, so a test can read back what the
     /// renderer wrote after the boxed writer was moved in.
@@ -757,15 +770,7 @@ mod tests {
         let buf = SharedBuf::default();
         {
             let mut r = TextRenderer::new(Box::new(buf.clone()));
-            let u = TokenUsage {
-                prompt_tokens: 20,
-                completion_tokens: 4,
-                total_tokens: 24,
-                prompt_tokens_details: Some(slimcode_ai::wire::PromptTokensDetails {
-                    cached_tokens: 16,
-                    cache_creation_input_tokens: 4,
-                }),
-            };
+            let u = usage_with_cache(20, 4, 16, 4);
             r.render(&DisplayItem::Usage(u)).unwrap();
         }
         assert_eq!(
@@ -863,15 +868,7 @@ mod tests {
     /// variant cannot be added without deciding what the TUI shows.
     #[test]
     fn adapter_maps_every_display_item_variant() {
-        let usage = TokenUsage {
-            prompt_tokens: 10,
-            completion_tokens: 5,
-            total_tokens: 15,
-            prompt_tokens_details: Some(slimcode_ai::wire::PromptTokensDetails {
-                cached_tokens: 8,
-                cache_creation_input_tokens: 2,
-            }),
-        };
+        let usage = usage_with_cache(10, 5, 8, 2);
         let cases: Vec<(DisplayItem, Option<RenderItem>)> = vec![
             (
                 DisplayItem::Text("hi".to_string()),
@@ -1060,13 +1057,13 @@ mod tests {
         // The estimate is the compaction estimator's: 40k chars / 4 = 10k
         // tokens over a 200k window = 5%.
         assert_eq!(
-            slimcode_app::compaction::estimate_total_tokens(&messages),
+            slimcode_sdk::compaction::estimate_total_tokens(&messages),
             10_000
         );
         assert_eq!(expected, ContextUsage::new(5.0, 200_000));
         // Sanity: the same window the compaction trigger reads.
         assert_eq!(
-            slimcode_app::compaction::estimated_context_window(),
+            slimcode_sdk::compaction::estimated_context_window(),
             200_000
         );
     }
@@ -1090,15 +1087,15 @@ mod tests {
 
     #[test]
     fn history_replay_pairs_tool_calls_with_results() {
-        use slimcode_core::session::Message;
+        use slimcode_sdk::Message;
         let history = vec![
             AgentMessage::text(Role::User, "check git"),
             AgentMessage::llm(Message {
                 role: Role::Assistant,
-                parts: vec![slimcode_ai::message::Part::Text {
+                parts: vec![slimcode_sdk::Part::Text {
                     text: String::new(),
                 }],
-                tool_calls: vec![slimcode_core::session::ToolCall {
+                tool_calls: vec![slimcode_sdk::ToolCall {
                     id: "call_1".to_string(),
                     name: "bash".to_string(),
                     arguments: r#"{"command":"git log"}"#.to_string(),
@@ -1150,7 +1147,7 @@ mod tests {
 
     #[test]
     fn history_replay_turns_skill_reads_into_skill_blocks() {
-        use slimcode_core::session::Message;
+        use slimcode_sdk::Message;
         let skill_block = r#"<skill name="grill" location="/x/SKILL.md">
 References are relative to /x.
 
@@ -1161,10 +1158,10 @@ Body.
         let history = vec![
             AgentMessage::llm(Message {
                 role: Role::Assistant,
-                parts: vec![slimcode_ai::message::Part::Text {
+                parts: vec![slimcode_sdk::Part::Text {
                     text: String::new(),
                 }],
-                tool_calls: vec![slimcode_core::session::ToolCall {
+                tool_calls: vec![slimcode_sdk::ToolCall {
                     id: "call_skill".to_string(),
                     name: "read".to_string(),
                     arguments: r#"{"path": "/x/SKILL.md"}"#.to_string(),
@@ -1206,7 +1203,7 @@ Body.
         let dir = unique_temp_dir("slimcode-tui-adapter-skill");
         std::fs::create_dir_all(&dir).unwrap();
         let cwd = dir.join("proj");
-        let store = slimcode_app::skills::SkillStore::new(&dir.join("home"), &cwd);
+        let store = slimcode_sdk::skills::SkillStore::new(&dir.join("home"), &cwd);
         let src = dir.join("grill.md");
         std::fs::write(
             &src,
@@ -1283,7 +1280,7 @@ Body.
         let dir = unique_temp_dir("slimcode-text-renderer-skill");
         std::fs::create_dir_all(&dir).unwrap();
         let cwd = dir.join("proj");
-        let store = slimcode_app::skills::SkillStore::new(&dir.join("home"), &cwd);
+        let store = slimcode_sdk::skills::SkillStore::new(&dir.join("home"), &cwd);
         let src = dir.join("grill.md");
         std::fs::write(
             &src,
@@ -1318,14 +1315,14 @@ Body.
 
     #[test]
     fn history_replay_marks_error_results_as_failed() {
-        use slimcode_core::session::Message;
+        use slimcode_sdk::Message;
         let history = vec![
             AgentMessage::llm(Message {
                 role: Role::Assistant,
-                parts: vec![slimcode_ai::message::Part::Text {
+                parts: vec![slimcode_sdk::Part::Text {
                     text: String::new(),
                 }],
-                tool_calls: vec![slimcode_core::session::ToolCall {
+                tool_calls: vec![slimcode_sdk::ToolCall {
                     id: "call_2".to_string(),
                     name: "bash".to_string(),
                     arguments: "{}".to_string(),
@@ -1348,15 +1345,15 @@ Body.
 
     #[test]
     fn history_replay_skips_system_and_keeps_text_before_tool_calls() {
-        use slimcode_core::session::Message;
+        use slimcode_sdk::Message;
         let history = vec![
             AgentMessage::text(Role::System, "be helpful"),
             AgentMessage::llm(Message {
                 role: Role::Assistant,
-                parts: vec![slimcode_ai::message::Part::Text {
+                parts: vec![slimcode_sdk::Part::Text {
                     text: "reasoning aloud".to_string(),
                 }],
-                tool_calls: vec![slimcode_core::session::ToolCall {
+                tool_calls: vec![slimcode_sdk::ToolCall {
                     id: "call_3".to_string(),
                     name: "read".to_string(),
                     arguments: "{}".to_string(),

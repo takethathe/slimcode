@@ -20,21 +20,26 @@
 //! so the new overrides reach the provider — the next prompt uses the new
 //! configuration without a restart (spec user story 22).
 
+#[cfg(test)]
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, SystemTime};
 
-use slimcode_app::compaction;
-use slimcode_app::config;
-use slimcode_app::context_files::resolve_project_home;
-use slimcode_app::session::{SessionStore, project_key};
-use slimcode_app::skills::{
+#[cfg(test)]
+use slimcode_sdk::Tool;
+use slimcode_sdk::catalog::SessionCatalog;
+use slimcode_sdk::compaction;
+use slimcode_sdk::config;
+use slimcode_sdk::skills::{
     CompletionScope, PreparedPrompt, SkillStore, complete_in, prepare_user_prompt,
 };
-use slimcode_app::{AgentMessage, Role, StopReason, TokenUsage};
-use slimcode_sdk::{AgentSession, AgentSessionOptions, Part, RunConfig, create_agent_session};
+use slimcode_sdk::todo::{self, TodoStatus as SdkTodoStatus};
+use slimcode_sdk::{
+    AgentMessage, AgentSession, AgentSessionOptions, BailianProvider, Part, Provider,
+    ProviderConfig, Role, RunConfig, StopReason, TokenUsage, create_agent_session,
+};
 
 use crate::cards::{
     CardController, CardEvent, CardProviderFactory, CardSink, CardSnapshot, CardTrigger,
@@ -130,7 +135,7 @@ pub struct SessionSnapshot {
 
 /// One row of the GUI `/` Completion popup: the exact spelling to commit to the
 /// input buffer and its short description. The GUI's own serializable mirror of
-/// `slimcode_app::skills::CompletionItem` (ADR-0024 D3: the wire types are the
+/// `slimcode_sdk::skills::CompletionItem` (ADR-0024 D3: the wire types are the
 /// GUI's, not a shared import).
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct CompletionItem {
@@ -142,8 +147,7 @@ pub struct CompletionItem {
 /// `Arc` — unlike the generator's [`CardProviderFactory`], which is consumed
 /// once per generation, a test may drive several generations.
 #[cfg(test)]
-type CardProviderSeam =
-    Arc<dyn Fn() -> Result<Box<dyn slimcode_app::Provider + Send>, String> + Send + Sync>;
+type CardProviderSeam = Arc<dyn Fn() -> Result<Box<dyn Provider + Send>, String> + Send + Sync>;
 
 /// The mutable controller state, guarded by [`AppController::inner`]. All
 /// mutations happen briefly under the lock; the worker only touches it once,
@@ -162,8 +166,8 @@ struct ControllerInner {
     settings_version: u64,
     /// The settings version the current session was created with.
     session_settings_version: u64,
-    /// The project-scoped store sharing the CLI/TUI repository.
-    store: SessionStore,
+    /// The project-scoped session catalog sharing the CLI/TUI repository.
+    catalog: SessionCatalog,
     /// The user + project skill registry backing the `/` completion popup
     /// (mirrors the CLI completion provider's skills snapshot, ADR-0026).
     skills: SkillStore,
@@ -174,11 +178,11 @@ struct ControllerInner {
     /// Test seam: a provider factory used when creating sessions. `None`
     /// (production) lets `create_agent_session` build its default provider.
     #[cfg(test)]
-    provider_factory: Option<Box<dyn Fn() -> Box<dyn slimcode_app::Provider + Send> + Send + Sync>>,
+    provider_factory: Option<Box<dyn Fn() -> Box<dyn Provider + Send> + Send + Sync>>,
     /// Test seam: the tool set injected into created sessions. `None`
     /// (production) lets `create_agent_session` build the default tools.
     #[cfg(test)]
-    tools_factory: Option<Box<dyn Fn() -> Vec<slimcode_app::Tool> + Send + Sync>>,
+    tools_factory: Option<Box<dyn Fn() -> Vec<Tool> + Send + Sync>>,
     /// Test seam: the provider the Card generator drives (production builds a
     /// fresh `BailianProvider`). The generator never shares the session's
     /// provider, so a Card cannot bill the conversation (ADR-0030 D5).
@@ -229,7 +233,7 @@ impl AppController {
             Ok(settings) => (settings, None),
             Err(message) => (GuiSettings::default(), Some(message)),
         };
-        let store = build_store(&home, &cwd);
+        let catalog = SessionCatalog::new(&home, &cwd);
         let skills = SkillStore::new(&home, &cwd);
         Self {
             inner: Arc::new(Mutex::new(ControllerInner {
@@ -240,7 +244,7 @@ impl AppController {
                 settings,
                 settings_version: 1,
                 session_settings_version: 1,
-                store,
+                catalog,
                 skills,
                 home,
                 cwd,
@@ -371,7 +375,7 @@ impl AppController {
             let id = old.session_id().to_string();
             let (options, model) = build_options(&inner.settings, &inner.home, &inner.cwd)?;
             let options = inject_test_seams(options, &inner);
-            let options = if store_has_log(&inner.store, &id) {
+            let options = if catalog_has_log(&inner.catalog, &id) {
                 options.with_session_id(id)
             } else {
                 options
@@ -591,8 +595,8 @@ impl AppController {
     pub fn list_sessions(&self) -> Result<Vec<SessionInfo>, String> {
         let inner = self.lock();
         inner
-            .store
-            .entries()?
+            .catalog
+            .list()?
             .into_iter()
             .map(|entry| {
                 Ok(SessionInfo {
@@ -616,10 +620,7 @@ impl AppController {
         if inner.state == SessionState::Running {
             return Err("a turn is already running".to_string());
         }
-        let path = inner.store.session_path(id)?;
-        if path.exists() {
-            fs::remove_file(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-        }
+        inner.catalog.delete(id)?;
         // Deleting the current session switches to a fresh one.
         let switched = inner.session.as_ref().is_some_and(|s| s.session_id() == id);
         if switched {
@@ -653,7 +654,7 @@ impl AppController {
         // The one app-layer derivation is the only Todo authority: live,
         // resumed, TUI and GUI all read the same projection. The host only
         // mirrors it into GUI-owned wire types (ADR-0024 D3).
-        let projection = slimcode_app::todo::project(&messages);
+        let projection = todo::project(&messages);
         let todos = TodoProjection {
             rows: projection
                 .rows
@@ -663,9 +664,9 @@ impl AppController {
                     title: row.title,
                     mark: row.mark,
                     status: match row.status {
-                        slimcode_app::todo::TodoStatus::Pending => TodoStatus::Pending,
-                        slimcode_app::todo::TodoStatus::InProgress => TodoStatus::InProgress,
-                        slimcode_app::todo::TodoStatus::Completed => TodoStatus::Completed,
+                        SdkTodoStatus::Pending => TodoStatus::Pending,
+                        SdkTodoStatus::InProgress => TodoStatus::InProgress,
+                        SdkTodoStatus::Completed => TodoStatus::Completed,
                     },
                 })
                 .collect(),
@@ -859,15 +860,15 @@ fn build_options(
 
 /// The provider configuration one Card generation uses: the same four-layer
 /// resolution as a turn, with the GUI settings on top.
-fn provider_config(settings: &GuiSettings) -> Result<slimcode_app::ProviderConfig, String> {
+fn provider_config(settings: &GuiSettings) -> Result<ProviderConfig, String> {
     config::load_app_config(settings.overrides()).map(|app| app.provider)
 }
 
 /// The production provider a Card generation drives: a fresh instance per
 /// generation, never the session's own, so a Card cannot bill the
 /// conversation (ADR-0030 D5).
-fn default_card_provider() -> Result<Box<dyn slimcode_app::Provider + Send>, String> {
-    Ok(Box::new(slimcode_app::BailianProvider::new()?))
+fn default_card_provider() -> Result<Box<dyn Provider + Send>, String> {
+    Ok(Box::new(BailianProvider::new()?))
 }
 
 /// Build the provider for one generation, honouring the tests' injected
@@ -888,22 +889,15 @@ fn card_provider_factory(_inner: &ControllerInner) -> CardProviderFactory {
     Box::new(default_card_provider)
 }
 
-/// The project-scoped store mirroring `create_agent_session`'s, so the GUI
-/// lists / resumes the exact sessions the CLI and TUI share.
-fn build_store(home: &Path, cwd: &Path) -> SessionStore {
-    let user_home = std::env::var_os("HOME").map(PathBuf::from);
-    let project_home = resolve_project_home(cwd, user_home.as_deref());
-    SessionStore::new(
-        home.join("sessions"),
-        project_key(&project_home),
-        project_home,
-    )
-}
-
-/// Whether the store holds a log for `id` (a session with no persisted
-/// history cannot be resumed; it is recreated fresh instead).
-fn store_has_log(store: &SessionStore, id: &str) -> bool {
-    store.session_path(id).is_ok_and(|path| path.exists())
+/// Whether the catalog's project-scoped store holds a log for `id` (a session
+/// with no persisted history cannot be resumed; it is recreated fresh instead).
+/// The catalog is built from the same home / cwd as `create_agent_session`, so
+/// the GUI lists and resumes exactly the sessions the CLI and TUI share.
+fn catalog_has_log(catalog: &SessionCatalog, id: &str) -> bool {
+    catalog
+        .store()
+        .session_path(id)
+        .is_ok_and(|path| path.exists())
 }
 
 /// Expand a leading `/skill:name` on each text part (ADR-0026) while leaving
@@ -1055,15 +1049,37 @@ mod tests {
     use super::*;
     use std::sync::{
         MutexGuard,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     };
     use std::time::Duration;
 
-    use slimcode_app::testutil::unique_temp_dir;
-    use slimcode_app::{
-        CancelToken, Delta, FinishReason, Message, Provider, ProviderConfig, Role, ToolSpec,
-    };
-    use slimcode_sdk::StopReason;
+    use slimcode_sdk::{CancelToken, Delta, FinishReason, Message, ToolSpec};
+
+    /// The Tauri host depends on `slimcode-sdk` alone among the engine crates
+    /// (ADR-0039 D3): a reintroduced direct dependency on an internal crate
+    /// must fail the GUI's own gates, not just the workspace architecture test.
+    #[test]
+    fn gui_slimcode_dependencies_are_sdk_only() {
+        let manifest = include_str!("../Cargo.toml");
+        assert!(!manifest.contains("slimcode-app"), "{manifest}");
+        assert!(!manifest.contains("slimcode-core"), "{manifest}");
+        assert!(!manifest.contains("slimcode-ai"), "{manifest}");
+        assert!(!manifest.contains("slimcode-commands"), "{manifest}");
+        assert!(manifest.contains("slimcode-sdk = { path"));
+    }
+
+    static TEMP_COUNTER: AtomicUsize = AtomicUsize::new(0);
+
+    /// The SDK's bounded steer / follow-up queue capacity (ADR-0021 D4), kept
+    /// local to the test so the host needs no internal app constant.
+    const USER_MESSAGE_QUEUE_CAPACITY: usize = 64;
+
+    fn unique_temp_dir(prefix: &str) -> PathBuf {
+        let n = TEMP_COUNTER.fetch_add(1, Ordering::SeqCst);
+        let dir = std::env::temp_dir().join(format!("{prefix}-{}-{n}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        dir
+    }
 
     /// A fresh scratch `home` + `cwd` (a git repo, so the project home
     /// resolves deterministically to `cwd` itself) for one test, with
@@ -1113,7 +1129,7 @@ mod tests {
         fn controller_with_tools<P, F>(&self, provider: P, tools: F) -> AppController
         where
             P: Provider + Clone + Send + Sync + 'static,
-            F: Fn() -> Vec<slimcode_app::Tool> + Send + Sync + 'static,
+            F: Fn() -> Vec<Tool> + Send + Sync + 'static,
         {
             let controller = self.controller(provider);
             controller
@@ -1376,8 +1392,8 @@ mod tests {
     }
 
     /// A deterministic tool the scripted provider can call.
-    fn probe_tool() -> slimcode_app::Tool {
-        slimcode_app::Tool::new(
+    fn probe_tool() -> Tool {
+        Tool::new(
             "probe",
             "returns a probe result",
             serde_json::json!({}),
@@ -1482,6 +1498,15 @@ mod tests {
             GuiWireEvent::TurnFinished { .. } => "turn_finished",
             GuiWireEvent::Compacted { .. } => "compacted",
             GuiWireEvent::Error { .. } => "error",
+            GuiWireEvent::TaskStarted { .. } => "task_started",
+            GuiWireEvent::TaskCompleted { .. } => "task_completed",
+            GuiWireEvent::TaskFailed { .. } => "task_failed",
+            GuiWireEvent::PreIteration { .. } => "pre_iteration",
+            GuiWireEvent::PostIteration { .. } => "post_iteration",
+            GuiWireEvent::AssistantMessage { .. } => "assistant_message",
+            GuiWireEvent::ToolCall { .. } => "tool_call",
+            GuiWireEvent::ToolResultEvent { .. } => "tool_result_event",
+            GuiWireEvent::ApprovalRedeemed { .. } => "approval_redeemed",
         }
     }
 
@@ -1563,7 +1588,7 @@ mod tests {
         assert!(snapshot.messages.is_empty());
         // No settings: the model resolves through the four-layer defaults
         // (the same `DEFAULT_MODEL` the CLI uses).
-        assert_eq!(snapshot.model, slimcode_app::config::DEFAULT_MODEL);
+        assert_eq!(snapshot.model, config::DEFAULT_MODEL);
         assert_eq!(controller.state(), SessionState::Idle);
     }
 
@@ -1826,12 +1851,14 @@ mod tests {
             events.len() >= 7,
             "expected a full turn stream, got {events:?}"
         );
-        // Opens with the user prompt message.
-        assert_eq!(kind_of(&events[0]), "message");
+        // ADR-0039 opens the turn with `task_started`; the user prompt message
+        // follows immediately, before any streamed display item.
+        assert_eq!(kind_of(&events[0]), "task_started");
         assert!(matches!(
-            &events[0],
+            &events[1],
             GuiWireEvent::Message { message, usage } if message.role() == &Role::User && usage.is_none()
         ));
+        assert_eq!(kind_of(events.last().unwrap()), "turn_finished");
         // The streamed text fragments are all delivered, in order.
         let text: String = events
             .iter()
@@ -2275,7 +2302,7 @@ mod tests {
             .expect("prompt starts");
         wait_until(|| started.load(Ordering::SeqCst));
 
-        for index in 0..slimcode_app::USER_MESSAGE_QUEUE_CAPACITY {
+        for index in 0..USER_MESSAGE_QUEUE_CAPACITY {
             controller
                 .steer(&format!("queued {index}"))
                 .expect("within capacity");
@@ -2286,7 +2313,7 @@ mod tests {
         assert!(err.contains("64"), "{err}");
         assert_eq!(
             controller.pending().steering.len(),
-            slimcode_app::USER_MESSAGE_QUEUE_CAPACITY
+            USER_MESSAGE_QUEUE_CAPACITY
         );
 
         controller.clear_pending();
@@ -2659,7 +2686,15 @@ mod tests {
             usage(10, 5),
         );
         let controller = scratch.controller_with_tools(provider, || {
-            slimcode_app::tools::build_tools(std::path::Path::new("."))
+            // The provider scripts `todo` calls; a minimal registered tool of
+            // that name is enough for the runner to pair each call with a
+            // result, and the projection is derived from Message history.
+            vec![Tool::new(
+                "todo",
+                "Manage the session Todo list.",
+                serde_json::json!({"type": "object", "properties": {"action": {"type": "string"}}}),
+                |_| Ok("ok".to_string()),
+            )]
         });
         let recorder = Recorder::new();
         controller
@@ -3269,7 +3304,7 @@ mod tests {
                         "{\"op\":\"add\",\"path\":\"/root\",\"value\":\"root\"}\n",
                     )))
                 }),
-                slimcode_app::ProviderConfig::new("k", "u", "m"),
+                ProviderConfig::new("k", "u", "m"),
                 String::new(),
                 CardTrigger::Manual,
             )

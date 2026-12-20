@@ -124,6 +124,32 @@ pub fn store_for(home: &Path, cwd: &Path) -> SessionStore {
     SessionStore::new(home.join("sessions"), project_key(cwd), cwd)
 }
 
+/// A stable `Debug` shape for one event, with the per-session `run_id`
+/// masked. Cross-session comparisons (sync vs async, prompt vs chat,
+/// persistent vs in-memory) use this so only the run identity differs.
+pub fn event_shape(event: &SdkEvent) -> String {
+    let debug = format!("{event:?}");
+    let marker = "run_id: \"";
+    let mut out = String::with_capacity(debug.len());
+    let mut rest = debug.as_str();
+    while let Some(index) = rest.find(marker) {
+        out.push_str(&rest[..index + marker.len()]);
+        out.push_str("<RUN>");
+        rest = &rest[index + marker.len()..];
+        match rest.find('"') {
+            Some(end) => rest = &rest[end..],
+            None => break,
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// The stable shapes of a whole event stream, in order.
+pub fn event_shapes(events: &[SdkEvent]) -> Vec<String> {
+    events.iter().map(event_shape).collect()
+}
+
 /// A recording event subscriber: collects every event it receives.
 #[derive(Clone, Default)]
 pub struct Recorder {

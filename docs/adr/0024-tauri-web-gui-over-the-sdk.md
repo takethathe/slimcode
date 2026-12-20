@@ -1,5 +1,9 @@
 # A Tauri web GUI over the SDK: the GUI 前端 as slimcode's third frontend
 
+> **Revised by [ADR-0039](./0039-unified-sdk-events-and-single-frontend-dependency.md):** D1's
+> `slimcode-app` dependency is dropped — the Tauri host depends on `slimcode-sdk` alone and takes
+> the session catalog, skills, config, Todo projection and usage estimation from the SDK.
+
 slimcode has two entry surfaces (ADR-0022): the `slimcode` binary (one-shot + TUI) and the
 programmatic `slimcode-sdk`. The SDK's synchronous, session-centric shape (ADR-0021 D4) and the FFI's
 wire-enum precedent (ADR-0023 D3) already settled the hard parts. This slice adds a **third frontend**:

@@ -15,11 +15,20 @@
 #[path = "common/mod.rs"]
 mod common;
 
+#[path = "approval.rs"]
+mod approval;
+
 #[path = "after_iteration_hook.rs"]
 mod after_iteration_hook;
 
 #[path = "after_turn_hook.rs"]
 mod after_turn_hook;
+
+#[path = "bot_harness.rs"]
+mod bot_harness;
+
+#[path = "bot_session_store.rs"]
+mod bot_session_store;
 
 #[path = "run_config_option.rs"]
 mod run_config_option;
@@ -50,6 +59,12 @@ mod follow_up;
 
 #[path = "in_memory_session.rs"]
 mod in_memory_session;
+
+#[path = "lifecycle_events.rs"]
+mod lifecycle_events;
+
+#[path = "memory_service.rs"]
+mod memory_service;
 
 #[path = "pending_lifecycle.rs"]
 mod pending_lifecycle;
@@ -83,3 +98,15 @@ mod part_reexport;
 
 #[path = "chat.rs"]
 mod chat;
+
+#[path = "frontend_services.rs"]
+mod frontend_services;
+
+#[path = "harness_small_items.rs"]
+mod harness_small_items;
+
+#[path = "subagent_reexport.rs"]
+mod subagent_reexport;
+
+#[path = "review_findings.rs"]
+mod review_findings;

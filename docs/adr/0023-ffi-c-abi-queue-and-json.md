@@ -1,5 +1,9 @@
 # A plain C ABI over the SDK, with a queue-delivered JSON event stream
 
+> **Revised by [ADR-0039](./0039-unified-sdk-events-and-single-frontend-dependency.md):** the
+> FFI wire enum gains kinds for the added `SdkEvent` lifecycle variants; the change is additive and
+> `abi_version` stays 1.
+
 ADR-0021 D1 recorded the FFI module as follow-up work: after the SDK landed (ADR-0021) and the CLI
 became a thin shell over it (ADR-0022), non-Rust hosts still had no entry point. A Node or Python
 program could only spawn the `slimcode` binary and parse its terminal output, which yields no

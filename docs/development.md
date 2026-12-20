@@ -54,6 +54,8 @@ cargo workspace，八个 crate，唯一二进制 `slimcode`：
 
 依赖方向由测试断言（ticket 06，`crates/cli/tests/architecture.rs`）：`ai` 无 slimcode 依赖；`core` → 仅 `ai`；`app` → `ai`/`core`/`commands`；`tui` 无 slimcode 依赖；`cli` → 全部（含 `sdk`：薄壳化后 CLI 消费 SDK 的 `AgentSession`，ADR-0022）；`sdk` → 仅 `app`（ADR-0021）；`ffi` → 仅 `sdk`（FFI 模块是 SDK 之上的薄 ABI 层）；`tui` 源码不得出现 `SessionStore`/`SkillStore`/`Config`。
 
+**SDK 前端服务面（ADR-0039 D4，ticket 02）**：前端所需的会话与配置服务都从 `slimcode-sdk` 取，不再直连 `app` / `commands`：`slimcode_sdk::catalog::SessionCatalog`（`list` / `snapshot` / `title` / `resume` / `delete`，包在 project-scoped `SessionStore` 上的薄 façade，行类型仍是 app 的 `SessionSummary`，快照仍是 `Session`，不造第二套 DTO）；`slimcode_sdk::config`（`load_app_config` / `Overrides` / `ApiKeySource` 等四层解析词汇的原样重导出）；`slimcode_sdk::skills`（`SkillStore` / `SkillScope` / `install` / `prepare_user_prompt` / `complete` / `complete_in`，补全候选同时含命令与技能并保留 `CompletionScope::Gui` 的 `gui_applicable` 过滤）。`TurnEndComponent` / `TurnEndCtx` / `compaction_turn_end` / `noop_turn_end` 与 `SpanRecorder` 也从 SDK 导出，宿主只依赖 `slimcode-sdk` 即可自定义收尾组件或 trace。前端导入切换与架构断言收紧属后续 ticket。
+
 ### crates/ai Bailian provider 与 LLM seam
 
 `ai` 拥有 LLM seam（ADR-0011 D1）：wire `Message`（`message` 模块）、`Provider` / `ToolSpec` /
@@ -366,6 +368,28 @@ system prompt 一样重新提供；未设置时循环逐字节保持旧行为。
 `Send + Sync + 'static` 的类型（否则 `prompt_async` 无法把 `Arc<Self>` 移进线程），由 adapter 包装成
 重导出的 `AfterTurn<'static>`。该 SDK 切片本身不改 FFI / CLI / GUI；后续 ADR-0037 只把 `run_config` 镜像给 FFI / GUI，`after_turn` 这类回调钩子仍为 SDK 专属。
 
+### crates/sdk 前端共享逻辑面（ADR-0039 D4）
+
+SDK 以 **curated re-export** 收口前端此前直连内部 crate 的共享逻辑，全部指向既有类型，不另造 DTO：
+
+- `slimcode_sdk::todo`：`project` / `replay` / `restore` / `save` 与 `Todo` / `TodoList` /
+  `TodoProjection` / `TodoProjectionRow` / `TodoStatus` / `TodoSnapshot` / `TodoAction`；两块 Todo
+  面板读到的仍是同一份从 Message history 派生的只读投影（ADR-0032）。
+- `slimcode_sdk::compaction`：  `estimated_context_window()` / `estimate_total_tokens()` /
+  `estimate_message_tokens()` / `should_compact()` / `DEFAULT_CONTEXT_WINDOW`；TUI footer 的
+  ContextUsage、GUI Usage HUD 与 turn-end 压缩阈值共用这一组估算，CLI 只做百分比与展示。
+- `slimcode_sdk::render`：`map_event` / `usage_summary`（`DisplayItem` / `Renderer` 仍在 crate
+  根重导出）；根层另重导出 `AgentEvent`，宿主仅依赖 SDK 即可构造事件并复用显示映射与文案。
+- `slimcode_sdk::commands`：`COMMANDS` / `Command` / `CommandKind` / `find` / `suggest`，包含别名、
+  `usage` 与 `gui_applicable`；命令**分发**仍是前端职责（ADR-0039 D5）。
+- `slimcode_sdk::history`：`HistoryStore` / `HISTORY_LIMIT` / `HISTORY_DISPLAY` /
+  `render_history` / `resolve_replay_index` / `trim_to_limit`；输入历史与 Session message history
+  严格分开。
+
+`slimcode-app` 同时从 `slimcode-commands` 转出命令词表，并从 core 转出 `AgentEvent` / `ToolCall`
+以满足这些公共函数的签名；依赖矩阵不变（`sdk → app`，`app → ai/core/commands`）。外部行为证据在
+`crates/sdk/tests/frontend_services.rs`，只通过 SDK 公共 API 驱动。
+
 ### crates/commands 命令注册表（`slimcode-commands`）
 
 前端无关的 `/` 命令定义与预测逻辑（纯数据 + 纯函数，无 I/O、无依赖）：
@@ -431,6 +455,13 @@ system prompt 一样重新提供；未设置时循环逐字节保持旧行为。
   `evict_over_quota` 以 mtime 最旧优先删到配额一半（`.jsonl` 与遗留 `.json` 一起计数，
   `DEFAULT_MAX_BYTES`，`with_max_bytes` 覆盖，跳过当前 session，删空目录，尽力而为），
   `cleanup_empty` 在启动时静默清理当前项目内重放不到任何 assistant 消息的 `.jsonl`；
+- `bot_session`：slimbot 兼容的 bot 会话存储（ADR-0038 D4）：`<root>/{channel}:{chat_id}.jsonl`
+  每条消息一行（role-tagged 的 `system`/`user`/`assistant`/`tool`，user content 可为旧纯文本或
+  typed blocks），`<root>/{channel}:{chat_id}.meta.json` 存 `consolidated_lines`、
+  `total_persisted`、`char_per_token_ratio`、`last_summary`；`append` 只追加不重写，`load`
+  按游标跳过头部行并对齐旧日志的 `total_persisted`，meta 原子写；Ephemeral session 全部写操作
+  为空操作、`finish()` 清空内存，不落盘也不进 consolidation。项目分区的 `SessionStore` 与
+  `BotSessionStore` 并存，二者均由 `slimcode-sdk` 重导出，宿主/preset 自行选择；
 - `history`：`HistoryStore`（`~/.slimcode/history.json`，JSON 数组，上限 500 条丢最旧）
   记录 `input history`（仅普通 prompt，不含 `/` 命令），与会话 `message history` 严格区分
   （见 GLOSSARY.md）；
@@ -997,6 +1028,24 @@ ADR-0037 的 `prompt_with_system` / `chat` 都是这么加进来的：五个新�
 {"kind":"compacted","before":0,"after":0}
 ```
 
+ADR-0039 追加的语义生命周期 kind 不改上面任何旧 kind 的 payload 或相对顺序；每个都带
+`run_id`、`turn_kind`（`attended` / `unattended`）与宿主自有字符串的 `extensions` map，
+未知 kind 的宿主可以直接忽略，`abi_version` 仍为 1：
+
+```json
+{"kind":"task_started","run_id":"…","turn_kind":"attended","extensions":{…}}
+{"kind":"task_completed","run_id":"…","turn_kind":"attended","extensions":{…},"stop_reason":"completed"}
+{"kind":"task_failed","run_id":"…","turn_kind":"attended","extensions":{…},"error":"…"}
+{"kind":"pre_iteration","run_id":"…","turn_kind":"attended","extensions":{…},"iteration":1}
+{"kind":"post_iteration","run_id":"…","turn_kind":"attended","extensions":{…},"iteration":1}
+{"kind":"assistant_message","run_id":"…","turn_kind":"attended","extensions":{…},"message":{…},"usage":null}
+{"kind":"tool_call","run_id":"…","turn_kind":"attended","extensions":{…},"tool_call_id":"…","name":"…","arguments":"{…}"}
+{"kind":"tool_result_event","run_id":"…","turn_kind":"attended","extensions":{…},"tool_call_id":"…","name":"…","ok":true,"result":"…"}
+{"kind":"approval_redeemed","run_id":"…","turn_kind":"attended","extensions":{…},"approval_id":"…"}
+```
+
+`tool_result_event` 是语义生命周期结果；旧的 `tool_result` 仍是流式 DisplayItem，形状不变。
+
 - `message.message` 用会话日志的 `AgentMessage` 形状（`{"kind":"llm",…}` /
   `{"kind":"compact_summary",…}`），因此队列、`messages_json` 与 JSONL 会话日志可以共用一个
   解码器；user 消息的 `parts` 可含 text / image（`{"type":"image","data_url":"…"}`），与
@@ -1008,8 +1057,11 @@ ADR-0037 的 `prompt_with_system` / `chat` 都是这么加进来的：五个新�
   `null`（**不**归一化零对象），读的时候要防御；
 - 一个纯文本回合的顺序：用户 `message` → `turn` → 流式 `reasoning`/`text` → assistant `message`
   （带 usage）→ `usage` → `stop` → `turn_finished`（权威的回合结束，总在最后；回合末自动压缩的
-  `compacted` 可能跟在它之后）。在到达 provider 之前就失败的回合没有 `stop` 与 `turn_finished`，
-  失败由 `prompt` 返回码 + `last_error()` 表达；
+  `compacted` 可能跟在它之后）。生命周期事件插在其中：`task_started` 在最前，
+  `pre_iteration` 在每个 provider 请求前，`post_iteration` 在工具批之后，
+  `task_completed` / `task_failed` 在 `turn_finished` 之前；上述旧 kind 的相对顺序不变。
+  在到达 provider 之前就失败的回合没有 `stop` 与 `turn_finished`，失败由 `prompt` 返回码 +
+  `last_error()` 表达；
 - `next_event` 的两种 `NULL` 不同：等待中被 `dispose` 唤醒 = 「会话结束了」，不是错误（`last_error`
   为空）；**调用时**句柄就 `NULL` / 未知 / 已 dispose = 错误（`last_error` 非空）。两者同为
   `NULL`，只能靠 `last_error` 区分。
@@ -1080,9 +1132,9 @@ stdlib-only 的 mock SSE 端点覆盖，`cargo test` 因此离线、无需 key�
 ### gui/ Tauri 桌面 GUI（`slimcode-gui`）
 
 第三个前端（ADR-0024）：一个 Tauri v2 桌面应用，UI 是 Web 技术（React + Vite + Tailwind，浅色
-现代风格），Rust 后端（**Tauri 宿主**）直接 path 依赖 `slimcode-sdk` 与 `slimcode-app`，内嵌
-agent 能力——不走 FFI（FFI 是给非 Rust 宿主的，Tauri 后端本身就是 Rust），不 spawn `slimcode`
-二进制。
+现代风格），Rust 后端（**Tauri 宿主**）只 path 依赖 `slimcode-sdk`，会话目录 / 技能 / 配置 /
+Todo 投影 / 上下文估算 / 显示映射都取 SDK 重导出（ADR-0039 D3/D4），内嵌 agent 能力——不走 FFI
+（FFI 是给非 Rust 宿主的，Tauri 后端本身就是 Rust），不 spawn `slimcode` 二进制。
 
 目录结构（独立于 cargo workspace，自己的 Cargo.toml / Cargo.lock 与两个 package.json）：
 
@@ -1141,10 +1193,12 @@ ADR-0037 没有给 `src-tauri/src` 增加新文件：`chat` 命令与设置字�
   不等会话锁），再 `clear_pending()` 把未投递文本交回前端填进输入框。`dispose` 清空两条队列，
   所以释放后不会留下谁都不认领的队列文本（`steer` / `follow_up` / `prompt` 一律返回
   disposed 错误），镜像也一并清空。
-- **会话共享**：与 CLI/TUI 共用同一 slimcode_home 下的 JSONL 会话仓库（同一个
-  `SessionStore.entries()` 出列表，`with_session_id` 续会），CLI 建的会话 GUI 能恢复、反之亦然；
-- **项目目录**：宿主用启动时的 `std::env::current_dir()` 作为项目目录（`resolve_project_home` →
-  按项目分区的会话仓库），所以 `tauri dev` 下是 `gui/src-tauri`（Tauri 在那儿起 `cargo run`），
+- **会话共享**：与 CLI/TUI 共用同一 slimcode_home 下的 JSONL 会话仓库（SDK 的
+  `SessionCatalog::list()` 出列表、`delete()` 删日志，续会仍走 `with_session_id`），CLI 建的会话
+  GUI 能恢复、反之亦然；
+- **项目目录**：宿主用启动时的 `std::env::current_dir()` 作为项目目录（SDK 的
+  `SessionCatalog::new` 内部复用 `resolve_project_home` → 按项目分区的会话仓库），所以
+  `tauri dev` 下是 `gui/src-tauri`（Tauri 在那儿起 `cargo run`），
   要验证真实项目空间就从目标目录直接跑打包后的二进制；v1 无目录选择器（规格未要求）；
 - **设置**：`gui.toml`（slimcode_home 下）存 `model` / `base_url` / `cache` / 可选 `api_key`，
   以及 ADR-0037 的全量会话设置：`system_prompt`、`system_prompt_exact`、`thinking`（UI 三态

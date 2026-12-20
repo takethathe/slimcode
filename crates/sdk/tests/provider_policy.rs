@@ -10,7 +10,7 @@
 //! failure path for a non-finite temperature.
 
 use crate::common::{
-    Recorder, done_stop, done_tools, probe_tool, tc_args, tc_start, test_env, text,
+    Recorder, done_stop, done_tools, event_shapes, probe_tool, tc_args, tc_start, test_env, text,
 };
 
 use std::path::Path;
@@ -387,7 +387,7 @@ fn agent_session_is_send_sync_and_async_parity_holds() {
         vec![tool_call(), vec![text("done"), done_stop()]]
     }
     fn shape(events: &[SdkEvent]) -> Vec<String> {
-        events.iter().map(|e| format!("{e:?}")).collect()
+        event_shapes(events)
     }
 
     let (_guard, _home, cwd) = test_env("sdk-policy-async");

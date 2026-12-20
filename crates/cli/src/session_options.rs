@@ -9,9 +9,9 @@
 
 use std::path::Path;
 
-use slimcode_ai::ProviderConfig;
-use slimcode_app::skills::Skill;
 use slimcode_sdk::AgentSessionOptions;
+use slimcode_sdk::ProviderConfig;
+use slimcode_sdk::skills::Skill;
 
 /// The startup-frozen options for any session this process creates: the cwd,
 /// the resolved home pinned (so the SDK uses the startup path's root instead
@@ -48,8 +48,8 @@ pub(crate) fn frozen_session_options(
 mod tests {
     use std::path::Path;
 
-    use slimcode_ai::ProviderConfig;
-    use slimcode_app::skills::Skill;
+    use slimcode_sdk::ProviderConfig;
+    use slimcode_sdk::skills::Skill;
 
     use super::frozen_session_options;
 
@@ -67,7 +67,7 @@ mod tests {
             description: "stress-test a plan".to_string(),
             disable_model_invocation: false,
             body: "# Grill\n\nPush back on the plan.".to_string(),
-            scope: slimcode_app::skills::SkillScope::Project,
+            scope: slimcode_sdk::skills::SkillScope::Project,
             dir: Path::new("/proj/.slimcode/skills/grill").to_path_buf(),
             file: Path::new("/proj/.slimcode/skills/grill/SKILL.md").to_path_buf(),
         }

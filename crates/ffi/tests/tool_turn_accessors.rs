@@ -60,7 +60,7 @@ fn a_tool_turn_emits_the_pair_and_the_next_request_carries_the_result() {
 
     let events = common::drain_until_turn_finished(handle);
     assert_eq!(
-        common::kinds(&events),
+        common::legacy_kinds(&events),
         [
             "message", // the user prompt enters history first
             "turn",    // turn 1: the tool-call round
@@ -76,6 +76,7 @@ fn a_tool_turn_emits_the_pair_and_the_next_request_carries_the_result() {
         ],
         "events: {events:#?}"
     );
+    let events = common::legacy_events(&events);
     assert_eq!(events[1]["turn"], 1);
     assert_eq!(events[3]["name"], "ls");
     assert_eq!(events[3]["arguments"], "{\"path\":\".\"}");

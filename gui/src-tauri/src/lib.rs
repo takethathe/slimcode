@@ -24,7 +24,7 @@ pub mod devshot;
 
 use std::path::PathBuf;
 
-use slimcode_app::config;
+use slimcode_sdk::config;
 
 use controller::AppController;
 use tauri::Url;

@@ -20,11 +20,21 @@
 //! touching the kernel.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use slimcode_core::agent::{
     AbortReason, AfterTurn, CancelToken, PhaseHooks, PreTool, Provider, ProviderConfig, RunSpec,
     RunState, StopReason, ToolHookAction,
 };
+
+use crate::agent_definition::AgentRegistry;
+use crate::approval::{ApprovalAskAbort, ApprovalRuntime, approval_phase_hooks};
+use crate::bot_context::BotContextInput;
+use crate::governance::{GovernancePersist, PressureAnchor, governance_pre_chat};
+use crate::provider_error::ProviderFailureRouter;
+use crate::subagent::subagent_phase_hooks;
+use crate::tool_result::{TOOL_RESULTS_DIR, ToolResultPipeline, persist_tool_result_file};
+use crate::turn_context::{TurnContext, turn_context_phase_hooks};
 
 use crate::AgentMessage;
 use crate::Session;
@@ -101,7 +111,8 @@ pub fn code_phase_hooks(
 /// engine ticket 08): when a turn is interrupted — the caller cancelled
 /// ([`StopReason::Cancelled`]), a loop guardrail fired ([`StopReason::MaxIterations`]
 /// / [`StopReason::Timeout`]), or a phase aborted (an [`AbortReason`] stashed in
-/// [`RunState::extensions`]) — the history is truncated back to the run's
+/// [`RunState::extensions`], except a deliberate approval Ask, which keeps its
+/// staged pending round) — the history is truncated back to the run's
 /// [`RunState::initial_message_count`] cursor, so a half-applied turn leaves the
 /// session exactly where it started. A clean [`StopReason::Completed`] keeps the
 /// full history.
@@ -115,7 +126,8 @@ pub fn rollback_after_turn() -> AfterTurn<'static> {
             let interrupted = matches!(
                 stop,
                 StopReason::Cancelled | StopReason::MaxIterations | StopReason::Timeout
-            ) || state.extensions.get::<AbortReason>().is_some();
+            ) || (state.extensions.get::<AbortReason>().is_some()
+                && state.extensions.get::<ApprovalAskAbort>().is_none());
             if interrupted {
                 state.messages.truncate(state.initial_message_count);
             }
@@ -125,18 +137,274 @@ pub fn rollback_after_turn() -> AfterTurn<'static> {
 }
 
 /// The **bot-type** default [`PhaseHooks`] bundle (ADR-0031 D5, engine ticket
-/// 08): the rollback-on-interrupt `after_turn` hook, and nothing else. A host
-/// picks it through `Engine::with_preset(Preset::Custom(bot_phase_hooks()))`; the
-/// loop guardrails that pair with it live on [`RunConfig`] (`max_iterations` /
+/// 08): the governance `pre_chat` hook and the rollback-on-interrupt
+/// `after_turn` hook. A host picks it through
+/// `Engine::with_preset(Preset::Custom(bot_phase_hooks()))` or the richer
+/// [`BotPreset`] / [`Preset::Bot`](crate::Preset::Bot) seam; the loop guardrails
+/// that pair with rollback live on [`RunConfig`] (`max_iterations` /
 /// `timeout`), which a bot run sets while the code run leaves unset.
 ///
-/// An empty bundle (or the code preset's [`code_phase_hooks`]) never truncates
-/// history, so the code path is byte-identical to before this hook existed.
+/// An empty bundle (or the code preset's [`code_phase_hooks`]) never governs
+/// or truncates history, so the code path is byte-identical to before these
+/// hooks existed.
 pub fn bot_phase_hooks() -> PhaseHooks<'static> {
-    PhaseHooks {
-        after_turn: vec![rollback_after_turn()],
-        ..PhaseHooks::default()
+    BotPreset::default().phase_hooks()
+}
+
+/// The **shipped default bot preset**: the hook-bundle skeleton every bot-type
+/// host starts from, with each default replaceable or disable-able.
+///
+/// It owns the components the loop expresses as phase hooks — `governance`
+/// before every provider request, rollback at run end, the tool-result
+/// pipeline (`after_tool`), and the configured context / approval / subagent /
+/// turn-context modules — plus the [`PressureAnchor`] their limits derive
+/// from, and an optional turn-end component (`with_turn_end`). Host-owned
+/// inputs (bootstrap text, memory documents, runtime context lines, the risk
+/// table, the agent registry, the workspace) enter through the typed builders;
+/// every default can still be disabled or extended with `with_extra_hooks`.
+#[derive(Clone)]
+pub struct BotPreset {
+    anchor: PressureAnchor,
+    governance: bool,
+    rollback: bool,
+    tool_pipeline: bool,
+    workspace: Option<PathBuf>,
+    context: Option<Arc<dyn Fn() -> BotContextInput + Send + Sync>>,
+    approval: Option<ApprovalRuntime>,
+    subagent: Option<AgentRegistry>,
+    turn_context: Option<Arc<TurnContext>>,
+    turn_end: Option<Arc<TurnEndComponent>>,
+    extra: Vec<Arc<dyn Fn() -> PhaseHooks<'static> + Send + Sync>>,
+    failure_router: Option<Arc<ProviderFailureRouter>>,
+}
+
+impl Default for BotPreset {
+    fn default() -> Self {
+        Self::new(32_000)
     }
+}
+
+impl BotPreset {
+    /// A bot preset anchored at `window_tokens` with governance and rollback
+    /// enabled. 32k is slimbot's default window anchor.
+    pub fn new(window_tokens: usize) -> Self {
+        Self {
+            anchor: PressureAnchor::new(window_tokens),
+            governance: true,
+            rollback: true,
+            tool_pipeline: true,
+            workspace: None,
+            context: None,
+            approval: None,
+            subagent: None,
+            turn_context: None,
+            turn_end: None,
+            extra: Vec::new(),
+            failure_router: None,
+        }
+    }
+
+    /// Replace the window anchor all governance limits derive from.
+    pub fn with_anchor(mut self, anchor: PressureAnchor) -> Self {
+        self.anchor = anchor;
+        self
+    }
+
+    /// Pin the workspace: governance microcompact persists stale tool results
+    /// under `<workspace>/tool-results/<call_id>.txt` and the tool-result
+    /// pipeline persists oversized results there. Without a workspace the
+    /// preset never writes files and leaves stale results untouched.
+    pub fn with_workspace(mut self, workspace: impl Into<PathBuf>) -> Self {
+        self.workspace = Some(workspace.into());
+        self
+    }
+
+    /// The pinned workspace, if any.
+    pub fn workspace(&self) -> Option<&Path> {
+        self.workspace.as_deref()
+    }
+
+    /// Mount host-supplied context assembly: the SDK builds the turn's system
+    /// prompt from this [`BotContextInput`] (bootstrap templates, memory
+    /// documents, last summary, runtime context) instead of the code preset's
+    /// environment / context-file / skills assembly.
+    pub fn with_context(mut self, input: BotContextInput) -> Self {
+        self.context = Some(Arc::new(move || input.clone()));
+        self
+    }
+
+    /// Mount a per-turn context provider: called once per turn so the host can
+    /// compute fresh runtime context (time, channel, chat origin) each time.
+    pub fn with_context_provider<F>(mut self, provider: F) -> Self
+    where
+        F: Fn() -> BotContextInput + Send + Sync + 'static,
+    {
+        self.context = Some(Arc::new(provider));
+        self
+    }
+
+    /// The assembled system prompt for one turn when context assembly is
+    /// configured; `None` leaves the SDK's default assembly in charge.
+    pub fn build_system_prompt(&self) -> Option<String> {
+        self.context
+            .as_ref()
+            .map(|provider| provider().system_prompt())
+    }
+
+    /// Mount the opt-in approval module's hooks.
+    pub fn with_approval(mut self, runtime: ApprovalRuntime) -> Self {
+        self.approval = Some(runtime);
+        self
+    }
+
+    /// Mount the subagent agent-list hook for this registry.
+    pub fn with_subagent(mut self, registry: AgentRegistry) -> Self {
+        self.subagent = Some(registry);
+        self
+    }
+
+    /// Install a per-turn `TurnContext` for the whole run (installed on
+    /// `pre_turn`, cleared when the run ends on every exit path).
+    pub fn with_turn_context(mut self, ctx: TurnContext) -> Self {
+        self.turn_context = Some(Arc::new(ctx));
+        self
+    }
+
+    /// Set the turn-end component the SDK session runs after a completed turn
+    /// instead of the code preset's checkpoint compaction. A bot session with
+    /// no turn-end component runs none (never the code compaction).
+    pub fn with_turn_end(mut self, turn_end: Arc<TurnEndComponent>) -> Self {
+        self.turn_end = Some(turn_end);
+        self
+    }
+
+    /// The mounted turn-end component, if any.
+    pub fn turn_end(&self) -> Option<Arc<TurnEndComponent>> {
+        self.turn_end.clone()
+    }
+
+    /// Disable governance: no repair/trim hook is mounted before requests.
+    pub fn without_governance(mut self) -> Self {
+        self.governance = false;
+        self
+    }
+
+    /// Disable rollback: an interrupted turn keeps its partial history.
+    pub fn without_rollback(mut self) -> Self {
+        self.rollback = false;
+        self
+    }
+
+    /// Disable the default tool-result pipeline (`after_tool` hook).
+    pub fn without_tool_result_pipeline(mut self) -> Self {
+        self.tool_pipeline = false;
+        self
+    }
+
+    /// Append a host-supplied hook bundle. Called once per turn so the factory
+    /// can build fresh closures; this is the seam additional modules use to
+    /// mount their own phases without touching this default bundle. Repeated
+    /// calls compose in call order instead of replacing the earlier bundle.
+    pub fn with_extra_hooks<F>(mut self, factory: F) -> Self
+    where
+        F: Fn() -> PhaseHooks<'static> + Send + Sync + 'static,
+    {
+        self.extra.push(Arc::new(factory));
+        self
+    }
+
+    /// Mount the host's provider failure router on this preset. The SDK
+    /// runtime classifies a failed turn and applies this router after the
+    /// session state is restored, so auth/quota alerts and context-length
+    /// pressure relief are reached on the normal `prompt` path.
+    pub fn with_failure_router(mut self, router: ProviderFailureRouter) -> Self {
+        self.failure_router = Some(Arc::new(router));
+        self
+    }
+
+    /// The mounted failure router, if any.
+    pub fn failure_router(&self) -> Option<&ProviderFailureRouter> {
+        self.failure_router.as_deref()
+    }
+
+    /// The anchor governing this preset's limits.
+    pub fn anchor(&self) -> PressureAnchor {
+        self.anchor
+    }
+
+    /// Whether the governance hook is mounted.
+    pub fn governance_enabled(&self) -> bool {
+        self.governance
+    }
+
+    /// Whether the rollback hook is mounted.
+    pub fn rollback_enabled(&self) -> bool {
+        self.rollback
+    }
+
+    /// Assemble the eight-phase bundle for one turn.
+    pub fn phase_hooks(&self) -> PhaseHooks<'static> {
+        let mut hooks = PhaseHooks::default();
+        if self.governance {
+            hooks
+                .pre_chat
+                .push(governance_pre_chat(self.anchor, self.governance_persist()));
+        }
+        if let Some(approval) = &self.approval {
+            extend_hooks(&mut hooks, approval_phase_hooks(approval.clone()));
+        }
+        if let Some(registry) = &self.subagent {
+            extend_hooks(&mut hooks, subagent_phase_hooks(registry.clone()));
+        }
+        if let Some(ctx) = &self.turn_context {
+            extend_hooks(&mut hooks, turn_context_phase_hooks(Arc::clone(ctx)));
+        }
+        if self.tool_pipeline {
+            let pipeline = match &self.workspace {
+                Some(workspace) => ToolResultPipeline::new(workspace, &self.anchor),
+                None => ToolResultPipeline::new("", &self.anchor).without_persist(),
+            };
+            extend_hooks(&mut hooks, pipeline.phase_hooks());
+        }
+        if self.rollback {
+            hooks.after_turn.push(rollback_after_turn());
+        }
+        // Every extra bundle is appended in the order it was mounted, in the
+        // same phase order as any built-in hook, never as privileged
+        // internals. A later module cannot silently evict an earlier one.
+        for extra in &self.extra {
+            extend_hooks(&mut hooks, extra());
+        }
+        hooks
+    }
+
+    /// Governance microcompact persistence: write the full stale result under
+    /// `tool-results/<call_id>.txt` when a workspace is pinned, otherwise leave
+    /// the result in place (never claim a path that was not written).
+    fn governance_persist(&self) -> GovernancePersist {
+        match self.workspace.clone() {
+            Some(workspace) => Arc::new(move |call_id: &str, content: &str| {
+                if call_id.is_empty() {
+                    return None;
+                }
+                persist_tool_result_file(&workspace, call_id, content).ok()?;
+                Some(format!("{TOOL_RESULTS_DIR}/{call_id}.txt"))
+            }),
+            None => Arc::new(|_call_id: &str, _content: &str| None),
+        }
+    }
+}
+
+/// Append every phase's hooks from `src` onto `dst`, preserving order.
+fn extend_hooks(dst: &mut PhaseHooks<'static>, src: PhaseHooks<'static>) {
+    dst.pre_turn.extend(src.pre_turn);
+    dst.pre_chat.extend(src.pre_chat);
+    dst.after_chat.extend(src.after_chat);
+    dst.pre_tool.extend(src.pre_tool);
+    dst.after_tool.extend(src.after_tool);
+    dst.post_iteration.extend(src.post_iteration);
+    dst.before_stop.extend(src.before_stop);
+    dst.after_turn.extend(src.after_turn);
 }
 
 /// Everything a turn-end component needs to work over the finished history:

@@ -21,16 +21,17 @@ use crossterm::terminal::{
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 
-use slimcode_ai::{ProviderConfig, TokenUsage};
-use slimcode_app::history::{HISTORY_DISPLAY, HistoryStore, render_history, resolve_replay_index};
-use slimcode_app::render::usage_summary;
-use slimcode_app::session::{SessionStore, format_minute, unix_secs};
-use slimcode_app::skills::{
+use slimcode_sdk::catalog::{SessionCatalog, format_minute, unix_secs};
+use slimcode_sdk::history::{HISTORY_DISPLAY, HistoryStore, render_history, resolve_replay_index};
+use slimcode_sdk::render::usage_summary;
+use slimcode_sdk::skills::{
     PreparedPrompt, Skill, SkillScope, SkillStore, is_builtin_command, parse_install_args,
     prepare_user_prompt,
 };
-use slimcode_core::session::Role;
-use slimcode_sdk::{AgentSession, Provider, SdkEvent, Tool, create_agent_session};
+use slimcode_sdk::{
+    AgentSession, Provider, ProviderConfig, Role, SdkEvent, SessionStore, TokenUsage, Tool,
+    create_agent_session,
+};
 use slimcode_tui::app::{App, Effect};
 use slimcode_tui::git::{current_branch, terminal_title};
 use slimcode_tui::handler::{
@@ -184,7 +185,7 @@ impl CliCompletions {
 impl CompletionProvider for CliCompletions {
     fn complete(&self, input: &str) -> Vec<CompletionItem> {
         let skills = self.skills.lock().expect("completions lock");
-        slimcode_app::skills::complete(input, &skills)
+        slimcode_sdk::skills::complete(input, &skills)
             .into_iter()
             .map(|item| CompletionItem {
                 value: item.value,
@@ -369,6 +370,18 @@ fn route_event(
             // from the compacted history too.
             adapter.emit_todos(&mut emit);
         }
+        // ADR-0039 lifecycle events are additive host-facing metadata. The
+        // TUI keeps rendering from the existing Display / Message vocabulary;
+        // listing them here keeps the match exhaustive without a wildcard.
+        SdkEvent::TaskStarted { .. }
+        | SdkEvent::TaskCompleted { .. }
+        | SdkEvent::TaskFailed { .. }
+        | SdkEvent::PreIteration { .. }
+        | SdkEvent::PostIteration { .. }
+        | SdkEvent::AssistantMessage { .. }
+        | SdkEvent::ToolCall { .. }
+        | SdkEvent::ToolResult { .. }
+        | SdkEvent::ApprovalRedeemed { .. } => {}
     }
 }
 
@@ -393,7 +406,10 @@ struct TuiSession<'a> {
     /// discovers skills and context files (ADR-0009).
     home: PathBuf,
     cwd: PathBuf,
-    store: &'a SessionStore,
+    /// The SDK's session catalog over the same project-scoped store the SDK
+    /// persists into (ADR-0039 D4): the picker lists through it instead of
+    /// reading the store directly.
+    catalog: SessionCatalog,
     history: &'a HistoryStore,
     skills: &'a SkillStore,
     /// The provider config resolved once at startup (ADR-0016). Frozen: it is
@@ -416,7 +432,7 @@ impl<'a> TuiSession<'a> {
         home: PathBuf,
         cwd: PathBuf,
         config: ProviderConfig,
-        store: &'a SessionStore,
+        store: &SessionStore,
         history: &'a HistoryStore,
         skills: &'a SkillStore,
         deps: Option<SessionDeps>,
@@ -429,10 +445,11 @@ impl<'a> TuiSession<'a> {
             deps.as_ref(),
             None,
         )?;
+        let catalog = SessionCatalog::from_store(store.clone(), &home, &cwd);
         Ok(TuiSession {
             home,
             cwd,
-            store,
+            catalog,
             history,
             skills,
             config,
@@ -539,7 +556,7 @@ impl<'a> TuiSession<'a> {
         arg: Option<&str>,
         emit: &mut dyn FnMut(RenderItem),
     ) -> ControlFlow {
-        if let Some(command) = slimcode_commands::find(name) {
+        if let Some(command) = slimcode_sdk::commands::find(name) {
             match command.name {
                 "/help" => return self.help(emit),
                 "/new" => return self.new_session(emit),
@@ -601,7 +618,7 @@ impl<'a> TuiSession<'a> {
             });
         }
         // Unknown command: the predictive notice (commands + skills).
-        let suggestions = slimcode_app::skills::combined_suggestions(&skills, name);
+        let suggestions = slimcode_sdk::skills::combined_suggestions(&skills, name);
         emit(RenderItem::Error(format!("unknown command: {name}")));
         if suggestions.is_empty() {
             emit(RenderItem::Notice(
@@ -619,12 +636,12 @@ impl<'a> TuiSession<'a> {
     /// The built-in command list, rendered by the CLI.
     fn help(&self, emit: &mut dyn FnMut(RenderItem)) -> ControlFlow {
         emit(RenderItem::Notice("commands:".to_string()));
-        let width = slimcode_commands::COMMANDS
+        let width = slimcode_sdk::commands::COMMANDS
             .iter()
             .map(|c| c.usage.chars().count())
             .max()
             .unwrap_or(0);
-        for command in slimcode_commands::COMMANDS {
+        for command in slimcode_sdk::commands::COMMANDS {
             let mut line = format!("  {:<width$}  {}", command.usage, command.description);
             if !command.aliases.is_empty() {
                 line.push_str(&format!("  (alias: {})", command.aliases.join(", ")));
@@ -734,7 +751,7 @@ impl<'a> TuiSession<'a> {
     /// The scan happens here, synchronously, so the library owns no filesystem
     /// knowledge; a scan failure is an error line and no picker.
     fn open_session_picker(&self, emit: &mut dyn FnMut(RenderItem)) -> ControlFlow {
-        match self.store.entries() {
+        match self.catalog.list() {
             Ok(entries) => {
                 let rows = entries
                     .into_iter()
@@ -1016,13 +1033,9 @@ mod tests {
     use std::fs;
     use std::sync::Condvar;
 
-    use slimcode_ai::wire::TokenUsage;
-    use slimcode_ai::{Delta, FinishReason};
-    use slimcode_app::context::ContextBuilder;
-    use slimcode_app::session::project_key;
-    use slimcode_core::agent::{CancelToken, ToolSpec};
-    use slimcode_core::session::{Message, Role};
     use slimcode_sdk::AgentMessage;
+    use slimcode_sdk::catalog::project_key;
+    use slimcode_sdk::{CancelToken, ContextBuilder, Delta, FinishReason, Message, ToolSpec};
     use slimcode_tui::footer::{ContextUsage, FooterUsage};
 
     /// A scratch directory for one test, removed on drop.
@@ -1449,7 +1462,7 @@ mod tests {
 
     /// A string that alone pushes the estimated history past the 92% threshold.
     fn over_threshold_text() -> String {
-        "y".repeat(slimcode_app::compaction::estimated_context_window() * 4)
+        "y".repeat(slimcode_sdk::compaction::estimated_context_window() * 4)
     }
 
     #[test]
@@ -1537,7 +1550,7 @@ mod tests {
             items,
             vec![RenderItem::Skill {
                 name: "grill".to_string(),
-                content: slimcode_app::skills::parse_skill_block(&prompt.text)
+                content: slimcode_sdk::skills::parse_skill_block(&prompt.text)
                     .unwrap()
                     .1
                     .to_string(),
@@ -1711,10 +1724,10 @@ mod tests {
             AgentMessage::text(Role::User, "list it"),
             AgentMessage::llm(Message {
                 role: Role::Assistant,
-                parts: vec![slimcode_ai::message::Part::Text {
+                parts: vec![slimcode_sdk::Part::Text {
                     text: String::new(),
                 }],
-                tool_calls: vec![slimcode_core::session::ToolCall {
+                tool_calls: vec![slimcode_sdk::ToolCall {
                     id: "call_1".to_string(),
                     name: "bash".to_string(),
                     arguments: r#"{"command":"ls"}"#.to_string(),
@@ -2499,7 +2512,7 @@ mod tests {
     fn a_full_queue_surfaces_an_error_naming_the_capacity() {
         let fx = Fixture::new("steer-full");
         let handler = fx.handler(FakeProvider::new(Vec::new()), no_tools());
-        for i in 0..slimcode_core::agent::USER_MESSAGE_QUEUE_CAPACITY {
+        for i in 0..slimcode_sdk::USER_MESSAGE_QUEUE_CAPACITY {
             handler.steer(&format!("m{i}")).expect("queued");
         }
         // The 65th is refused with the capacity in the message, and the frame
@@ -2508,7 +2521,7 @@ mod tests {
         assert!(err.contains("64"), "{err}");
         assert_eq!(
             handler.withdraw_pending().len(),
-            slimcode_core::agent::USER_MESSAGE_QUEUE_CAPACITY
+            slimcode_sdk::USER_MESSAGE_QUEUE_CAPACITY
         );
     }
 
@@ -2623,7 +2636,7 @@ mod tests {
             "the compaction cost must be included"
         );
         let context = context.expect("a context estimate");
-        let expected = slimcode_app::compaction::estimate_total_tokens(&messages(&handler)) as f64;
+        let expected = slimcode_sdk::compaction::estimate_total_tokens(&messages(&handler)) as f64;
         assert!(context.percent > 0.0, "a zero snapshot: {context:?}");
         assert_eq!(
             context.percent,

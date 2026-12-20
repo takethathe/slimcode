@@ -16,7 +16,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
-use slimcode_app::config::Overrides;
+use slimcode_sdk::config::Overrides;
 
 /// The settings file's name under the slimcode home.
 pub const SETTINGS_FILE: &str = "gui.toml";
@@ -123,9 +123,17 @@ fn tighten_permissions(_path: &Path) -> Result<(), String> {
 mod tests {
     use super::*;
     use std::path::PathBuf;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static COUNTER: AtomicUsize = AtomicUsize::new(0);
 
     fn temp_home(tag: &str) -> PathBuf {
-        let dir = slimcode_app::testutil::unique_temp_dir(&format!("slimcode-gui-settings-{tag}"));
+        let n = COUNTER.fetch_add(1, Ordering::SeqCst);
+        let dir = std::env::temp_dir().join(format!(
+            "slimcode-gui-settings-{tag}-{}-{n}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).expect("create temp home");
         dir
     }

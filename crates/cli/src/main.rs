@@ -26,14 +26,14 @@ use std::env;
 use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
 
-use slimcode_ai::ProviderConfig;
-use slimcode_app::config::{self, Overrides};
-use slimcode_app::context_files::resolve_project_home;
-use slimcode_app::history::HistoryStore;
-use slimcode_app::render::Renderer;
-use slimcode_app::session::{SessionStore, project_key};
-use slimcode_app::skills::{PreparedPrompt, Skill, SkillStore, prepare_user_prompt};
-use slimcode_sdk::{AgentSession, AgentSessionOptions, SdkEvent, create_agent_session};
+use slimcode_sdk::catalog::project_key;
+use slimcode_sdk::config::{self, Overrides};
+use slimcode_sdk::history::HistoryStore;
+use slimcode_sdk::skills::{PreparedPrompt, Skill, SkillStore, prepare_user_prompt};
+use slimcode_sdk::{
+    AgentSession, AgentSessionOptions, ProviderConfig, Renderer, SdkEvent, SessionStore,
+    create_agent_session, resolve_project_home,
+};
 
 fn usage() -> String {
     format!(
@@ -557,7 +557,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn chmod_warning_fires_for_loose_file_with_file_key() {
-        let dir = slimcode_app::testutil::unique_temp_dir("chmod-loose");
+        let dir = crate::testutil::unique_temp_dir("chmod-loose");
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("config.toml");
         std::fs::write(&path, "[ai]\napi_key = \"sk-x\"\n").unwrap();
@@ -571,7 +571,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn chmod_warning_silent_for_tight_file() {
-        let dir = slimcode_app::testutil::unique_temp_dir("chmod-tight");
+        let dir = crate::testutil::unique_temp_dir("chmod-tight");
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("config.toml");
         std::fs::write(&path, "[ai]\napi_key = \"sk-x\"\n").unwrap();
@@ -582,7 +582,7 @@ mod tests {
 
     #[test]
     fn chmod_warning_silent_when_key_not_from_file() {
-        let dir = slimcode_app::testutil::unique_temp_dir("chmod-env");
+        let dir = crate::testutil::unique_temp_dir("chmod-env");
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("config.toml");
         std::fs::write(&path, "[ai]\napi_key = \"sk-x\"\n").unwrap();
@@ -592,7 +592,7 @@ mod tests {
 
     #[test]
     fn chmod_warning_silent_when_config_missing() {
-        let dir = slimcode_app::testutil::unique_temp_dir("chmod-missing");
+        let dir = crate::testutil::unique_temp_dir("chmod-missing");
         let path = dir.join("config.toml");
         assert_eq!(chmod_warning(&path, config::ApiKeySource::File), None);
     }
@@ -636,14 +636,14 @@ mod tests {
     /// sent after the CLI normalized the prompt. Injected via
     /// `AgentSessionOptions::with_provider` (the SDK's test seam).
     struct FakeProvider {
-        script: Vec<Vec<slimcode_ai::Delta>>,
+        script: Vec<Vec<slimcode_sdk::Delta>>,
         calls: usize,
         error: Option<String>,
         seen: std::sync::Arc<std::sync::Mutex<Vec<Vec<String>>>>,
     }
 
     impl FakeProvider {
-        fn new(script: Vec<Vec<slimcode_ai::Delta>>) -> Self {
+        fn new(script: Vec<Vec<slimcode_sdk::Delta>>) -> Self {
             Self {
                 script,
                 calls: 0,
@@ -666,19 +666,19 @@ mod tests {
         }
     }
 
-    impl slimcode_app::Provider for FakeProvider {
+    impl slimcode_sdk::Provider for FakeProvider {
         fn chat(
             &mut self,
-            messages: &[slimcode_core::session::Message],
-            _tools: &[slimcode_core::agent::ToolSpec],
+            messages: &[slimcode_sdk::Message],
+            _tools: &[slimcode_sdk::ToolSpec],
             _config: &ProviderConfig,
-            _cancel: &slimcode_core::agent::CancelToken,
-            on_delta: &mut dyn FnMut(slimcode_ai::Delta) -> Result<(), String>,
-        ) -> Result<Option<slimcode_ai::TokenUsage>, String> {
+            _cancel: &slimcode_sdk::CancelToken,
+            on_delta: &mut dyn FnMut(slimcode_sdk::Delta) -> Result<(), String>,
+        ) -> Result<Option<slimcode_sdk::TokenUsage>, String> {
             self.seen.lock().unwrap().push(
                 messages
                     .iter()
-                    .map(slimcode_core::session::Message::text_content)
+                    .map(slimcode_sdk::Message::text_content)
                     .collect(),
             );
             if let Some(e) = &self.error {
@@ -702,7 +702,7 @@ mod tests {
         f: impl FnOnce(&std::path::Path, &std::path::Path) -> T,
     ) -> T {
         let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let root = slimcode_app::testutil::unique_temp_dir(tag);
+        let root = crate::testutil::unique_temp_dir(tag);
         let home = root.join("home");
         let cwd = root.join("proj");
         std::fs::create_dir_all(&home).unwrap();
@@ -752,7 +752,7 @@ mod tests {
             description: "stress-test a plan".to_string(),
             disable_model_invocation: false,
             body: "# Grill\n\nPush back on the plan.".to_string(),
-            scope: slimcode_app::skills::SkillScope::Project,
+            scope: slimcode_sdk::skills::SkillScope::Project,
             dir: std::path::PathBuf::from("/proj/.slimcode/skills/grill"),
             file: std::path::PathBuf::from("/proj/.slimcode/skills/grill/SKILL.md"),
         }
@@ -766,22 +766,22 @@ mod tests {
         with_scratch_home("cli-oneshot-stream", |home, cwd| {
             let provider = FakeProvider::new(vec![
                 vec![
-                    slimcode_ai::Delta::Text("hello ".to_string()),
-                    slimcode_ai::Delta::Text("world".to_string()),
-                    slimcode_ai::Delta::ToolCallStart {
+                    slimcode_sdk::Delta::Text("hello ".to_string()),
+                    slimcode_sdk::Delta::Text("world".to_string()),
+                    slimcode_sdk::Delta::ToolCallStart {
                         index: 0,
                         id: "c1".to_string(),
                         name: "probe".to_string(),
                     },
-                    slimcode_ai::Delta::ToolCallArgs {
+                    slimcode_sdk::Delta::ToolCallArgs {
                         index: 0,
                         fragment: "{}".to_string(),
                     },
-                    slimcode_ai::Delta::Done(slimcode_ai::FinishReason::ToolCalls),
+                    slimcode_sdk::Delta::Done(slimcode_sdk::FinishReason::ToolCalls),
                 ],
                 vec![
-                    slimcode_ai::Delta::Text("done".to_string()),
-                    slimcode_ai::Delta::Done(slimcode_ai::FinishReason::Stop),
+                    slimcode_sdk::Delta::Text("done".to_string()),
+                    slimcode_sdk::Delta::Done(slimcode_sdk::FinishReason::Stop),
                 ],
             ]);
             let buf = SharedBuf::default();
@@ -794,7 +794,7 @@ mod tests {
                 Box::new(buf.clone()),
                 move |opts| {
                     create_agent_session(opts.with_provider(Box::new(provider)).with_tools(vec![
-                        slimcode_app::Tool::new(
+                        slimcode_sdk::Tool::new(
                             "probe",
                             "returns a probe result",
                             serde_json::json!({}),
@@ -821,8 +821,8 @@ mod tests {
     fn one_shot_creates_a_frozen_non_persisting_session() {
         with_scratch_home("cli-oneshot-nopersist", |home, cwd| {
             let provider = FakeProvider::new(vec![vec![
-                slimcode_ai::Delta::Text("hi".to_string()),
-                slimcode_ai::Delta::Done(slimcode_ai::FinishReason::Stop),
+                slimcode_sdk::Delta::Text("hi".to_string()),
+                slimcode_sdk::Delta::Done(slimcode_sdk::FinishReason::Stop),
             ]]);
             let buf = SharedBuf::default();
             let code = run_once_with(
@@ -876,8 +876,8 @@ mod tests {
     fn one_shot_skill_trigger_reaches_the_provider_as_a_skill_block() {
         with_scratch_home("cli-oneshot-skill", |home, cwd| {
             let provider = FakeProvider::new(vec![vec![
-                slimcode_ai::Delta::Text("ok".to_string()),
-                slimcode_ai::Delta::Done(slimcode_ai::FinishReason::Stop),
+                slimcode_sdk::Delta::Text("ok".to_string()),
+                slimcode_sdk::Delta::Done(slimcode_sdk::FinishReason::Stop),
             ]]);
             let seen = provider.seen();
             let skills = [test_skill()];

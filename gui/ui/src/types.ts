@@ -53,6 +53,20 @@ export type AgentMessage =
       previous_summary?: string;
     };
 
+/** ADR-0039 lifecycle metadata, present on every semantic lifecycle kind. */
+export type TurnKind = "attended" | "unattended";
+export type EventExtensions = Record<string, string>;
+export type LifecycleMeta = {
+  run_id: string;
+  turn_kind: TurnKind;
+  extensions: EventExtensions;
+};
+
+/** Additive lifecycle kinds: the frontend may ignore any of them. */
+type Lifecycle<K extends string, T = Record<string, never>> = LifecycleMeta & {
+  kind: K;
+} & T;
+
 export type GuiWireEvent =
   | { kind: "turn"; turn: number }
   | { kind: "reasoning"; text: string }
@@ -75,7 +89,25 @@ export type GuiWireEvent =
   | { kind: "message"; message: AgentMessage; usage: TokenUsage | null }
   | { kind: "turn_finished"; stop_reason: StopReason }
   | { kind: "compacted"; before: number; after: number }
-  | { kind: "error"; message: string };
+  | { kind: "error"; message: string }
+  | Lifecycle<"task_started">
+  | Lifecycle<"task_completed", { stop_reason: StopReason }>
+  | Lifecycle<"task_failed", { error: string }>
+  | Lifecycle<"pre_iteration", { iteration: number }>
+  | Lifecycle<"post_iteration", { iteration: number }>
+  | Lifecycle<
+      "assistant_message",
+      { message: AgentMessage; usage: TokenUsage | null }
+    >
+  | Lifecycle<
+      "tool_call",
+      { tool_call_id: string; name: string; arguments: string }
+    >
+  | Lifecycle<
+      "tool_result_event",
+      { tool_call_id: string; name: string; ok: boolean; result: string }
+    >
+  | Lifecycle<"approval_redeemed", { approval_id: string }>;
 
 export type ContextInfo = {
   percent: number;

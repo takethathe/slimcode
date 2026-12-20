@@ -1,5 +1,11 @@
 # A programmatic SDK crate with a future FFI module and CLI thin-shell
 
+> **Revised by [ADR-0031](./0031-portable-engine-seven-phase-hook-pipeline.md) and
+> [ADR-0039](./0039-unified-sdk-events-and-single-frontend-dependency.md):** the Engine beneath
+> `AgentSession` is the portable loop (ADR-0031); frontends depend on `slimcode-sdk` alone and
+> the SDK gains a session catalog plus the frontend services (ADR-0039), lifting D5's
+> out-of-scope line for multi-session management.
+
 slimcode's coding-agent capabilities — one agent turn, streamed events, the seven tools, session
 persistence, skills, context files, auto-compaction — are only reachable through the `slimcode`
 binary (one-shot text or the TUI). pi solves this by shipping an SDK: `pi-coding-agent` exposes

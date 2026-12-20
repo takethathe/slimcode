@@ -1,5 +1,9 @@
 # GUI and FFI catch up to the SDK session surface
 
+> **Revised by [ADR-0039](./0039-unified-sdk-events-and-single-frontend-dependency.md):** the FFI
+> and GUI wire event vocabularies grow additively with the lifecycle variants merged into
+> `SdkEvent`; the callback-hook and async-facade exclusions stay unchanged.
+
 After the FFI exact-system-prompt slice, the SDK gained a per-turn exact system override
 (`prompt_with_system`), static `thinking` / `temperature` options, per-iteration hooks and
 `provider_policy`, multimodal `Part` values with the `chat` entry, an `after_turn` hook and

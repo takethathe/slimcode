@@ -126,6 +126,19 @@ notice 行（措辞与 CLI 共用 `usage_summary`，含同样式汇总）。`{pc
 前缀需 ≥ 1024 token 才会实际命中（默认 system 提示较短时可能不触发，属运行时
 行为，不影响代码正确性）。
 
+### Memory service（bot harness 的长期记忆）
+
+`slimcode-app::memory`（ADR-0038 D5）提供 category 划分的长期记忆：文档读写、
+缺失/模板判定的有效读取、按段落的关键词检索（中英文均支持，索引只在内存里
+按内容指纹惰性重建）、写前快照与历史 JSONL + 游标。SDK 只做 curated re-export，
+宿主通过 `MemoryLayout` 提供**每个文档路径、bootstrap 模板以及 history /
+cursor / snapshot 路径**，服务本身不硬编码产品文档名。文档存储是可替换的
+`MemoryBackend`；默认 `MarkdownBackend` 直接读写宿主指定的 Markdown 文件，
+传入 slimbot 布局即可原样读写旧工作区。`memory_search` 工具由
+`memory_search_tool(Arc<Mutex<MemoryService>>)` 构造，宿主自行挂到工具集；
+code preset 的默认八工具不变。搜索结果只返回段落、category、heading 与来源，
+失败结果遵循 Tool outcome 契约（`Error: ` 前缀 + `ok: false`）。
+
 ## 设计动机
 
 上下文组装曾散落在 CLI 的两个前端（非交互 `run_once` 与交互 TUI 的 `submit_prompt`）

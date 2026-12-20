@@ -39,9 +39,11 @@ fn prompt_streams_ordered_display_and_ends_with_turn_finished() {
             stop_reason: StopReason::Completed
         })
     ));
-    // The user prompt's Message event opens the turn, before the stream.
+    // `TaskStarted` opens the turn; the user prompt's Message event follows
+    // immediately, before the streamed display items.
+    assert!(matches!(events.first(), Some(SdkEvent::TaskStarted { .. })));
     assert!(matches!(
-        events.first(),
+        events.get(1),
         Some(SdkEvent::Message { message, usage: None })
             if message.text_content() == "hi"
     ));

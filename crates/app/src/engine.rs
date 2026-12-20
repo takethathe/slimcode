@@ -47,6 +47,11 @@ pub enum Preset {
         cwd: PathBuf,
         history: Vec<AgentMessage>,
     },
+    /// The shipped default bot bundle ([`preset::BotPreset`]): governance
+    /// before every provider request and rollback on an interrupted turn, with
+    /// each component replaceable or disable-able and a hook seam for the
+    /// opt-in modules later tickets mount. The code preset never sees it.
+    Bot(preset::BotPreset),
     /// A host brings its own eight-phase bundle (a bot preset, a custom embed,
     /// or the SDK's code-hooks + steering-adapters merge): the engine runs
     /// exactly those hooks and no defaults of its own.
@@ -158,6 +163,7 @@ impl<'a> Engine<'a> {
                 cwd,
                 history,
             } => preset::code_phase_hooks(&skills, &cwd, history),
+            Preset::Bot(config) => config.phase_hooks(),
             Preset::Custom(phases) => phases,
         };
         runner::run_turn_with_pipeline(

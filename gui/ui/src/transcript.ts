@@ -189,6 +189,17 @@ function reduceBlock(state: Block[], event: GuiWireEvent): Block[] {
     }
     case "turn":
     case "turn_finished":
+    // ADR-0039 lifecycle kinds are additive; the transcript keeps rendering
+    // from the display / message kinds, so they deliberately reduce to nothing.
+    case "task_started":
+    case "task_completed":
+    case "task_failed":
+    case "pre_iteration":
+    case "post_iteration":
+    case "assistant_message":
+    case "tool_call":
+    case "tool_result_event":
+    case "approval_redeemed":
       break;
   }
   return blocks;
@@ -219,7 +230,7 @@ function imageUrlsOf(message: Extract<AgentMessage, { kind: "llm" }>): string[] 
   );
 }
 
-/** Parse a `<skill>` activation block. Mirrors `slimcode_app::skills::parse_skill_block`:
+/** Parse a `<skill>` activation block. Mirrors `slimcode_sdk::skills::parse_skill_block`:
  *  only when `text` *starts with* `<skill name="…"` does it yield the skill's
  *  `name` and inner `content`; anything else (a mid-text mention, an
  *  unterminated tag, plain prose) yields `null`. A trailing task argument after

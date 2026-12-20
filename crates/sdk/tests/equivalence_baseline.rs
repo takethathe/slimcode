@@ -32,6 +32,8 @@ use slimcode_sdk::{AgentSession, AgentSessionOptions, SdkEvent, create_agent_ses
 struct Observable {
     /// The ordered event stream (every `SdkEvent`, one compact string each).
     events: Vec<String>,
+    /// The pre-ADR-0039 events alone, asserted byte-for-byte unchanged.
+    legacy_events: Vec<String>,
     /// The `prompt` return value.
     stop: Option<String>,
     /// The error string when `prompt` failed (one line, temp paths masked).
@@ -151,7 +153,76 @@ fn norm_event(e: &SdkEvent) -> String {
         ),
         SdkEvent::TurnFinished { stop_reason } => format!("turn_finished({stop_reason:?})"),
         SdkEvent::Compacted { before, after } => format!("compacted({before},{after})"),
+        SdkEvent::TaskStarted { meta } => format!(
+            "task_started(run={},kind={:?},ext={:?})",
+            meta.run_id, meta.turn_kind, meta.extensions
+        ),
+        SdkEvent::TaskCompleted { meta, stop_reason } => format!(
+            "task_completed(run={},kind={:?},ext={:?},reason={stop_reason:?})",
+            meta.run_id, meta.turn_kind, meta.extensions
+        ),
+        SdkEvent::TaskFailed { meta, error } => format!(
+            "task_failed(run={},kind={:?},ext={:?},error={error})",
+            meta.run_id, meta.turn_kind, meta.extensions
+        ),
+        SdkEvent::PreIteration { meta, iteration } => format!(
+            "pre_iteration(run={},kind={:?},ext={:?},iteration={iteration})",
+            meta.run_id, meta.turn_kind, meta.extensions
+        ),
+        SdkEvent::PostIteration { meta, iteration } => format!(
+            "post_iteration(run={},kind={:?},ext={:?},iteration={iteration})",
+            meta.run_id, meta.turn_kind, meta.extensions
+        ),
+        SdkEvent::AssistantMessage {
+            meta,
+            message,
+            usage,
+        } => format!(
+            "assistant_message(run={},kind={:?},ext={:?},message={}::{};usage={})",
+            meta.run_id,
+            meta.turn_kind,
+            meta.extensions,
+            label_role(message),
+            message.text_content(),
+            usage
+                .map(|u| u.total_tokens.to_string())
+                .unwrap_or("-".into())
+        ),
+        SdkEvent::ToolCall {
+            meta,
+            tool_call_id,
+            name,
+            arguments,
+        } => format!(
+            "tool_call(run={},kind={:?},ext={:?},id={tool_call_id},name={name},args={arguments})",
+            meta.run_id, meta.turn_kind, meta.extensions
+        ),
+        SdkEvent::ToolResult {
+            meta,
+            tool_call_id,
+            name,
+            ok,
+            result,
+        } => format!(
+            "tool_result(run={},kind={:?},ext={:?},id={tool_call_id},name={name},ok={ok},result={result})",
+            meta.run_id, meta.turn_kind, meta.extensions
+        ),
+        SdkEvent::ApprovalRedeemed { meta, approval_id } => format!(
+            "approval_redeemed(run={},kind={:?},ext={:?},id={approval_id})",
+            meta.run_id, meta.turn_kind, meta.extensions
+        ),
     }
+}
+
+/// Whether an event belongs to the pre-ADR-0039 vocabulary.
+fn is_legacy_event(e: &SdkEvent) -> bool {
+    matches!(
+        e,
+        SdkEvent::Display(_)
+            | SdkEvent::Message { .. }
+            | SdkEvent::TurnFinished { .. }
+            | SdkEvent::Compacted { .. }
+    )
 }
 
 /// Read the session's log, masking the header's identity fields; returns the
@@ -228,6 +299,13 @@ fn capture(
         .map(norm_event)
         .map(|e| mask(&e, home, cwd, &sid, &created))
         .collect();
+    let legacy_events: Vec<String> = recorder
+        .events()
+        .iter()
+        .filter(|e| is_legacy_event(e))
+        .map(norm_event)
+        .map(|e| mask(&e, home, cwd, &sid, &created))
+        .collect();
     let history: Vec<String> = session
         .messages()
         .iter()
@@ -237,6 +315,7 @@ fn capture(
 
     Observable {
         events,
+        legacy_events,
         stop,
         error,
         title: session.title().map(|t| mask(&t, home, cwd, &sid, &created)),

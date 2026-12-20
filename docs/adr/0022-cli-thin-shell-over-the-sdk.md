@@ -1,5 +1,10 @@
 # CLI thin-shell over the SDK: dependency reversal, SDK face extensions, accepted regressions
 
+> **Revised by [ADR-0039](./0039-unified-sdk-events-and-single-frontend-dependency.md):** D1's
+> dependency row (`cli` → every crate) and D4's placement of the picker list, skills, config and
+> commands outside the SDK are superseded — the CLI depends on `slimcode-sdk` and the
+> `slimcode-tui` widget crate alone, and those services are exposed by the SDK.
+
 ADR-0021 shipped `slimcode-sdk` and recorded the CLI thin-shell refactor as follow-up work. It
 landed here. Before this slice the turn orchestration existed in **three** copies: the SDK's
 `AgentSession::prompt` (ADR-0021 D2), the one-shot `run_once`, and the TUI's

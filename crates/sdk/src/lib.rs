@@ -16,6 +16,10 @@
 //! persists as the existing JSONL session log
 //! (project-partitioned, `/session`-picker compatible), replayable through
 //! [`slimcode_app::session::SessionStore`].
+//! Hosts pick a persistence model from the crate's curated re-exports: the
+//! project-partitioned [`SessionStore`] for code sessions or the slimbot-compatible
+//! [`BotSessionStore`] (with memory-only [`BotSession::ephemeral`]) for bot runs
+//! (ADR-0038 D4).
 //!
 //! The crate depends only on `slimcode-app` (→ `ai` / `core` / `commands`),
 //! never on a terminal crate, so non-terminal hosts can embed it
@@ -35,20 +39,23 @@
 //! [`AgentSession::dispose`] clears both queues, rejects every later `steer` /
 //! `follow_up` / `prompt`, cancels an in-flight turn, and silences subscribers.
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, SyncSender};
 use std::sync::{Arc, Mutex};
 
 mod bus;
+pub mod catalog;
 mod facade;
 
-use slimcode_app::config::{self, Overrides};
-use slimcode_app::context::{ContextBuilder, Environment};
-use slimcode_app::context_files::{load_context_files, resolve_project_home};
+use slimcode_app::config as app_config;
+use slimcode_app::config::Overrides;
+use slimcode_app::context::Environment;
+use slimcode_app::context_files::load_context_files;
 use slimcode_app::engine;
 use slimcode_app::preset;
-use slimcode_app::session::{SessionStore, infer_title, new_session_id, now_rfc3339, project_key};
+use slimcode_app::session::{infer_title, new_session_id, now_rfc3339, project_key};
 use slimcode_app::skills::SkillStore;
 use slimcode_app::tools;
 
@@ -60,20 +67,186 @@ use slimcode_app::tools;
 /// `slimcode-app` dependency. [`Context`] and [`Renderer`] are included because
 /// [`Engine::run_turn`] names them; [`ensure_finite_temperature`] is shared with
 /// hosts so every boundary reports the same error.
-pub use slimcode_app::context::Context;
+pub use slimcode_app::bot_session::{
+    BotContent, BotContentBlock, BotMessage, BotMessageMeta, BotSession, BotSessionMeta,
+    BotSessionStore, BotToolCall, DEFAULT_CHAR_PER_TOKEN_RATIO,
+};
+pub use slimcode_app::context::{Context, ContextBuilder};
+/// Project-home resolution and keying, so a frontend can build the same
+/// project-scoped store the SDK pins into its sessions (ADR-0039 D4).
+pub use slimcode_app::context_files::resolve_project_home;
+/// Bot-harness memory building blocks (ADR-0038 D5): the host supplies the
+/// document paths/templates and may replace the backend; the SDK only curates
+/// the exports and mounts the `memory_search` tool when the host asks for it.
+pub use slimcode_app::memory::{
+    DEFAULT_LIMIT, DocumentSnapshot, EditOutcome, HistoryEntry, HistoryStore, MAX_LIMIT,
+    MEMORY_SEARCH_TOOL_NAME, MarkdownBackend, MemoryBackend, MemoryCategory, MemoryEntry,
+    MemoryLayout, MemoryService, ScoredEntry, SnapshotRef, SnapshotStore, memory_search_tool,
+};
 pub use slimcode_app::render::{DisplayItem, Renderer};
+pub use slimcode_app::session::SessionStore;
 pub use slimcode_app::skills::Skill;
 pub use slimcode_app::{
     AbortReason, AfterChat, AfterChatHook, AfterTool, AfterToolHook, AfterTurn, AfterTurnHook,
-    AgentMessage, BailianProvider, BeforeStop, CancelToken, Delta, Engine, Extensions,
+    AgentEvent, AgentMessage, BailianProvider, BeforeStop, CancelToken, Delta, Engine, Extensions,
     FinishReason, FollowUpQueue, GateHook, HookAction, Message, MessageStopReason, Part,
     PhaseHooks, PostIteration, PreChat, PreTool, PreToolHook, PreTurn, Preset, Provider,
-    ProviderConfig, ProviderSettingsPatch, Role, RunConfig, RunSpec, RunState, Session, StopReason,
-    TokenUsage, Tool, ToolDecision, ToolHookAction, ToolSpec, Tracer, UserMessageQueue,
-    drain_user_messages_before_stop, drain_user_messages_pre_chat, ensure_finite_temperature,
-    follow_up_when_stopped,
+    ProviderConfig, ProviderSettingsPatch, Role, RunConfig, RunSpec, RunState, Session,
+    SpanRecorder, StopReason, TokenUsage, Tool, ToolCall, ToolDecision, ToolHookAction, ToolSpec,
+    Tracer, USER_MESSAGE_QUEUE_CAPACITY, UserMessageQueue, drain_user_messages_before_stop,
+    drain_user_messages_pre_chat, ensure_finite_temperature, follow_up_when_stopped,
 };
 
+/// The turn-end seam and the code preset's two helpers, exported so a host
+/// that customizes compaction / consolidation needs only `slimcode-sdk`
+/// (ADR-0039 D4). `SpanRecorder` above closes the same gap for a host's own
+/// [`Tracer`].
+pub use slimcode_app::preset::{TurnEndComponent, TurnEndCtx, compaction_turn_end, noop_turn_end};
+
+/// Bot harness building blocks, curated so a bot host depends on `slimcode-sdk`
+/// alone (ADR-0038 D3/D5). The implementations live in `slimcode-app`; this
+/// crate only re-exports them alongside the Engine seam they plug into. The
+/// modules stay reachable for the full type surface, and the entry points a
+/// host mounts directly are named at the root.
+pub use slimcode_app::bot_context::BotContextInput;
+pub use slimcode_app::consolidation;
+pub use slimcode_app::consolidation::{
+    ConsolidationOutcome, ConsolidationPin, ConsolidationTurnEnd, HistorySink, PinRule,
+    apply_consolidation, consolidate, consolidate_with_pin, should_consolidate,
+};
+pub use slimcode_app::governance;
+pub use slimcode_app::governance::{
+    PressureAnchor, PressureLimits, apply_tool_result_budget, backfill_missing_tool_results,
+    drop_orphan_tool_results, govern, governance_pre_chat, microcompact, snip_messages,
+};
+pub use slimcode_app::preset::BotPreset;
+
+/// Opt-in approval module (ADR-0038 D6): the host supplies the tool-name →
+/// risk-level table and wraps a [`BotPreset`] with [`approval_bot_preset`].
+/// The code preset never mounts it, so it never emits `ApprovalRedeemed`.
+pub use slimcode_app::approval;
+pub use slimcode_app::approval::{
+    ApprovalAskAbort, ApprovalConfig, ApprovalRuntime, ApprovalStore, ControlLevel, GateDecision,
+    GateEnv, LevelControls, LiveApprovals, PendingApproval, RedeemedApprovals, RiskLevel,
+    RiskTable, UNREDEEMED_TEXT_PREFIX, VETOED_TEXT_PREFIX, approval_bot_preset,
+    approval_phase_hooks, args_hash, denied_text, is_live_pin, merge_approval_rounds,
+    pending_guidance_text, pin_approval_id_of, take_redeemed, unattended_denied_text,
+    user_boundary_before, vetoed_text,
+};
+
+/// Small harness items (ADR-0038 D1): provider failure classification /
+/// routing, tool-result post-processing, the workspace path sandbox and the
+/// per-turn `TurnContext`. Implementations live in `slimcode-app`; the SDK
+/// curates the surface so a bot host depends on `slimcode-sdk` alone. The
+/// modules themselves are re-exported so the two `classify` helpers stay
+/// namespaced (`provider_error::classify` / `path_sandbox::classify`).
+pub use slimcode_app::path_sandbox;
+pub use slimcode_app::path_sandbox::{
+    MEMORY_DOCUMENT, ProtectedKind, WorkspaceSandbox, refusal_text,
+};
+pub use slimcode_app::provider_error;
+pub use slimcode_app::provider_error::{
+    ProviderError, ProviderErrorKind, ProviderFailureEffects, ProviderFailureRoute,
+    ProviderFailureRouter, apply_provider_failure_route, classify_run_error, route_for,
+};
+pub use slimcode_app::tool_result;
+pub use slimcode_app::tool_result::{
+    TOOL_RESULTS_DIR, ToolResultPipeline, build_persisted_reference, ensure_nonempty_tool_result,
+    format_tool_error, persist_tool_result, persist_tool_result_file, process_tool_result,
+    truncate_text_head_tail,
+};
+pub use slimcode_app::turn_context;
+pub use slimcode_app::turn_context::{
+    TurnContext, clear_turn_context, current_turn, current_turn_origin, current_turn_target,
+    install_turn_context, turn_context_phase_hooks, with_turn_context,
+};
+
+/// Subagent facility (ADR-0038 D7): the opt-in runtime, its `ToolCatalog`,
+/// agent definitions and the `subagent` tool, curated so a bot host depends on
+/// `slimcode-sdk` alone. The code preset never mounts any of it.
+pub use slimcode_app::agent_definition::{
+    AgentDefError, AgentDefinition, AgentRegistry, FORBIDDEN_AGENT_TOOLS, default_tool_set,
+    load_registry, parse_agent, validate_tools,
+};
+pub use slimcode_app::subagent::{
+    AcquireMode, CompletedRun, ProviderFactory, ResultSink, SUBAGENT_TOOL_NAME, StartReject,
+    StartRequest, StartedRun, SubagentResult, SubagentRuntime, compose_result, mount_subagent,
+    subagent_phase_hooks, subagent_tool,
+};
+pub use slimcode_app::tool_catalog::{ToolCatalog, ToolFactory, ToolOverrides};
+
+/// The session catalog: list / snapshot / title / resume / delete over the
+/// project-scoped session store, so frontends never open session files
+/// themselves (ADR-0039 D4).
+pub use catalog::SessionCatalog;
+
+/// Four-layer config resolution and host overrides (ADR-0039 D4). The types
+/// are the app layer's own vocabulary, re-exported verbatim — no second
+/// config DTO.
+pub mod config {
+    pub use slimcode_app::config::{
+        ApiKeySource, AppConfig, ConfigAnswers, DEFAULT_BASE_URL, DEFAULT_MAX_MB, DEFAULT_MODEL,
+        ENV_API_KEY, ENV_BASE_URL, ENV_CACHE, ENV_HOME, ENV_MODEL, Overrides, load_app_config,
+        max_mb_to_bytes, merge_config_toml, read_ai_fields, resolve_max_mb, slimcode_home,
+    };
+}
+
+/// Skill discovery / installation, `/skill:name` prompt preprocessing and
+/// the shared command-plus-skill completion candidates (ADR-0039 D4).
+/// Re-exports only: one vocabulary for every frontend.
+pub mod skills {
+    pub use slimcode_app::skills::{
+        CompletionItem, CompletionScope, PreparedPrompt, Skill, SkillScope, SkillStore, SkillView,
+        combined_suggestions, complete, complete_in, find_skill, format_skills_for_prompt,
+        is_builtin_command, parse_install_args, parse_skill_block, prepare_user_prompt,
+        skill_for_read_args, skill_trigger, suggest_skills,
+    };
+}
+
+/// The canonical `/` command registry and its prediction helpers (ADR-0026,
+/// ADR-0039 D4). Frontends own command dispatch, but the names, aliases,
+/// usage strings and `gui_applicable` flag have one shared source of truth.
+pub mod commands {
+    pub use slimcode_app::{COMMANDS, Command, CommandKind, find, suggest};
+}
+
+/// The persisted input-history store and its display helpers (ADR-0039 D4).
+/// This is frontend input recall, deliberately distinct from Session message
+/// history; the CLI and a host share the same file format and rendering.
+pub mod history {
+    pub use slimcode_app::history::{
+        HISTORY_DISPLAY, HISTORY_LIMIT, HistoryStore, render_history, resolve_replay_index,
+        trim_to_limit,
+    };
+}
+
+/// The read-only Todo projection derived from a Session's Message history
+/// (ADR-0032, ADR-0039 D4). The two Todo panels and any host derive the same
+/// finished rows from the same history; nothing is cached or persisted here.
+pub mod todo {
+    pub use slimcode_app::todo::{
+        Todo, TodoAction, TodoList, TodoProjection, TodoProjectionRow, TodoSnapshot, TodoStatus,
+        project, replay, restore, save,
+    };
+}
+
+/// Context-window occupancy and token estimation shared by the TUI footer,
+/// the GUI Usage HUD and the compaction threshold (ADR-0039 D4). These are the
+/// same helpers the code preset's turn-end compaction calls, so no frontend
+/// reproduces the estimator or the window constant.
+pub mod compaction {
+    pub use slimcode_app::compaction::{
+        DEFAULT_CONTEXT_WINDOW, estimate_message_tokens, estimate_total_tokens,
+        estimated_context_window, should_compact,
+    };
+}
+
+/// The frontend-agnostic event-to-display mapping and usage summary wording
+/// (ADR-0004, ADR-0039 D4). Hosts consume the same `DisplayItem` vocabulary
+/// the CLI renderer paints; no second display DTO is introduced.
+pub mod render {
+    pub use slimcode_app::render::{map_event, usage_summary};
+}
 /// The runtime-agnostic async facade over the synchronous kernel (ADR-0031 D3,
 /// engine ticket 07): a [`PromptFuture`] for a turn driven on a dedicated OS
 /// thread and an [`EventStream`] of the session's read-only events, reached
@@ -277,6 +450,39 @@ fn after_iteration_adapter(hook: Arc<AfterIterationHook>) -> PostIteration<'stat
     }))
 }
 
+/// Whether a run is driven by an attending user or an unattended host.
+///
+/// Carried on every semantic lifecycle event (ADR-0039 D1) and by the opt-in
+/// approval module, which share this one type. Defined in `slimcode-app` and
+/// re-exported here so both host surfaces name the same enum.
+pub use slimcode_app::TurnKind;
+
+/// The host-owned map carried verbatim on every lifecycle event.
+///
+/// Values are strings so the SDK stays serde-free and the FFI / GUI wire
+/// encoders can forward them without a schema negotiation; a host puts an
+/// owner id or an attachment descriptor here as a JSON string of its own.
+pub type EventExtensions = BTreeMap<String, String>;
+
+/// Generic metadata shared by every semantic lifecycle event.
+///
+/// `run_id` is generated per turn from the session id plus a monotonic counter
+/// and is stable across all lifecycle events of that turn. `turn_kind` and
+/// `extensions` are fixed at session creation by
+/// [`AgentSessionOptions::with_turn_kind`] /
+/// [`AgentSessionOptions::with_extensions`]. The same map is called
+/// `extensions` on both the SDK option and the wire payload; only the type
+/// name [`EventExtensions`] retains the "event" qualifier.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EventMeta {
+    /// Stable identity of the run this event belongs to.
+    pub run_id: String,
+    /// Whether the run is attended or unattended.
+    pub turn_kind: TurnKind,
+    /// Host-supplied data forwarded untouched.
+    pub extensions: EventExtensions,
+}
+
 /// One event delivered to a subscriber during a turn, in subscription order.
 ///
 /// Event order for one `prompt`: streamed `Display` items (text / reasoning /
@@ -289,6 +495,16 @@ fn after_iteration_adapter(hook: Arc<AfterIterationHook>) -> PostIteration<'stat
 /// provider / tools / session state is put back, so a listener that reads the
 /// session inside them (`messages()` / `usage()`) sees the turn's own result —
 /// never the pre-turn snapshot the state was taken from.
+///
+/// The nine semantic lifecycle variants — [`Self::TaskStarted`],
+/// [`Self::TaskCompleted`], [`Self::TaskFailed`], [`Self::PreIteration`],
+/// [`Self::PostIteration`], [`Self::AssistantMessage`], [`Self::ToolCall`],
+/// [`Self::ToolResult`] and [`Self::ApprovalRedeemed`] — all carry the same
+/// [`EventMeta`]: a stable `run_id`, the [`TurnKind`] of the run and the host's
+/// `extensions` map. The map is created once with
+/// [`AgentSessionOptions::with_extensions`] and forwarded verbatim; the FFI and
+/// GUI wire events keep their ABI-compatible `extensions` field name for the
+/// same map (ADR-0039 D1/D2).
 #[derive(Clone, Debug)]
 pub enum SdkEvent {
     /// A streamed display unit (text fragment, thinking line, tool start /
@@ -309,6 +525,48 @@ pub enum SdkEvent {
     /// Emitted after the `TurnFinished` of the turn that crossed the threshold,
     /// or synchronously by `compact_now`; never emitted when compaction fails.
     Compacted { before: usize, after: usize },
+    /// The run began. First event of a turn, before the user prompt enters
+    /// history; channel-facing status notices stay in the host.
+    TaskStarted { meta: EventMeta },
+    /// The run ended cleanly (`Completed` / `Cancelled` / a guardrail stop),
+    /// emitted after the turn state is put back and before `TurnFinished`.
+    TaskCompleted {
+        meta: EventMeta,
+        stop_reason: StopReason,
+    },
+    /// The run failed before reaching a clean stop; no `TurnFinished` follows.
+    TaskFailed { meta: EventMeta, error: String },
+    /// A provider request is about to start; `iteration` is 1-based.
+    PreIteration { meta: EventMeta, iteration: usize },
+    /// A tool batch has landed and the loop can start another iteration.
+    PostIteration { meta: EventMeta, iteration: usize },
+    /// An assistant message entered history (after any phase rewrite).
+    AssistantMessage {
+        meta: EventMeta,
+        message: AgentMessage,
+        usage: Option<TokenUsage>,
+    },
+    /// One call of a tool batch is about to dispatch.
+    ToolCall {
+        meta: EventMeta,
+        tool_call_id: String,
+        name: String,
+        arguments: String,
+    },
+    /// One tool result is about to enter history.
+    ToolResult {
+        meta: EventMeta,
+        tool_call_id: String,
+        name: String,
+        ok: bool,
+        result: String,
+    },
+    /// The approval module redeemed an Ask at the turn-end boundary (opt-in;
+    /// the code preset never mounts approval, so it never emits this).
+    ApprovalRedeemed {
+        meta: EventMeta,
+        approval_id: String,
+    },
 }
 
 /// Stop receiving events from a session. Dropping the returned value without
@@ -383,11 +641,21 @@ pub struct AgentSessionOptions {
     /// is unset) as the system message: no Environment, project context or
     /// Skills sections. Defaults to `false`.
     pub system_prompt_exact: bool,
+    /// Mount the shipped default bot preset (governance before every provider
+    /// request, rollback on an interrupted turn, the default tool-result
+    /// pipeline, and the context / approval / subagent / turn-context /
+    /// turn-end modules configured on the preset) instead of the code preset's
+    /// phase hooks. `None` keeps the code bundle; when the preset has no
+    /// workspace the session cwd is pinned. Lifecycle events, steering and
+    /// provider policy are layered on top either way, so a bot session emits
+    /// the same event vocabulary as a code one.
+    pub bot_preset: Option<BotPreset>,
     /// The turn-end component run once after a completed turn (auto-compaction)
-    /// and by `compact_now`. `None` uses the code preset's default
-    /// compaction (`slimcode_app::preset::compaction_turn_end`); a host swaps in
-    /// its own consolidation, or disables the step with
-    /// `slimcode_app::preset::noop_turn_end`.
+    /// and by `compact_now`. `None` uses the code preset's default compaction
+    /// ([`compaction_turn_end`]) for a code session, while a bot-preset session
+    /// uses its preset's own turn-end component or none at all (never the code
+    /// compaction). A host swaps in consolidation or disables the step with
+    /// [`noop_turn_end`].
     pub turn_end: Option<Arc<preset::TurnEndComponent>>,
     /// Static default for the thinking flag on **loop iteration requests
     /// only**. `None` leaves today's behavior (thinking on, wire omits
@@ -424,6 +692,13 @@ pub struct AgentSessionOptions {
     /// an uncapped run; creation time only, never persisted, so a resumed
     /// session supplies the config again. Provider settings never belong here.
     pub run_config: RunConfig,
+    /// The class of runs this session drives. Defaults to
+    /// [`TurnKind::Attended`] and appears on every lifecycle event.
+    pub turn_kind: TurnKind,
+    /// Host data forwarded verbatim on every lifecycle event's `extensions`
+    /// map. Defaults to empty; creation time only, never persisted. The same
+    /// field name is used on the wire payloads for ABI readability.
+    pub extensions: EventExtensions,
 }
 
 impl AgentSessionOptions {
@@ -444,6 +719,7 @@ impl AgentSessionOptions {
             skills: None,
             system_prompt: None,
             system_prompt_exact: false,
+            bot_preset: None,
             turn_end: None,
             thinking: None,
             temperature: None,
@@ -451,6 +727,8 @@ impl AgentSessionOptions {
             provider_policy: None,
             after_turn: None,
             run_config: RunConfig::default(),
+            turn_kind: TurnKind::Attended,
+            extensions: EventExtensions::new(),
         }
     }
 
@@ -535,11 +813,22 @@ impl AgentSessionOptions {
         self
     }
 
+    /// Mount the shipped default bot preset instead of the code preset's
+    /// phase hooks. Every other layer — lifecycle events, steering, provider
+    /// policy and the host's after-turn hook — stays the same, so a bot run
+    /// emits the same events and usage as a code run. A bot session's turn-end
+    /// component is the preset's own or none, never the code compaction.
+    pub fn with_bot_preset(mut self, preset: BotPreset) -> Self {
+        self.bot_preset = Some(preset);
+        self
+    }
+
     /// Replace or disable the turn-end component. Passing
-    /// `slimcode_app::preset::noop_turn_end` (as an `Arc<dyn
-    /// preset::TurnEndComponent>`) turns off auto-compaction and `compact_now`
-    /// alike; a custom component runs in their place. `None` (the default) keeps
-    /// the code preset's compaction.
+    /// [`noop_turn_end`] (as an `Arc<dyn TurnEndComponent>`) turns off
+    /// auto-compaction and `compact_now` alike; a custom component runs in
+    /// their place. `None` (the default) keeps the code preset's compaction
+    /// for a code session and the preset's own turn-end (or none) for a bot
+    /// session.
     pub fn with_turn_end(mut self, turn_end: Arc<preset::TurnEndComponent>) -> Self {
         self.turn_end = Some(turn_end);
         self
@@ -601,6 +890,20 @@ impl AgentSessionOptions {
     /// default. Provider settings stay in `ProviderConfig` (ADR-0016).
     pub fn with_run_config(mut self, run_config: RunConfig) -> Self {
         self.run_config = run_config;
+        self
+    }
+
+    /// Set the class carried on every lifecycle event (defaults to
+    /// [`TurnKind::Attended`]). Creation time only, never persisted.
+    pub fn with_turn_kind(mut self, turn_kind: TurnKind) -> Self {
+        self.turn_kind = turn_kind;
+        self
+    }
+
+    /// Replace the host extension map carried on every lifecycle event.
+    /// Creation time only, never persisted.
+    pub fn with_extensions(mut self, extensions: EventExtensions) -> Self {
+        self.extensions = extensions;
         self
     }
 }
@@ -669,6 +972,8 @@ pub struct AgentSession {
     /// the capacity. `Send + Sync`, so the session stays both.
     bus_tx: SyncSender<bus::BusMsg>,
     next_listener_id: AtomicUsize,
+    /// Monotonic per-session run counter used to build each turn's `run_id`.
+    run_seq: AtomicUsize,
     // Immutable per-session resources (never change; SessionStore methods
     // take &self), kept outside the mutex.
     config: ProviderConfig,
@@ -686,11 +991,15 @@ pub struct AgentSession {
     system_prompt: Option<String>,
     /// Whether to suppress Environment, project context and Skills sections.
     system_prompt_exact: bool,
+    /// The default phase bundle to mount each turn: the bot preset when a bot
+    /// host opted in, otherwise the code preset's hooks.
+    bot_preset: Option<BotPreset>,
     store: Option<SessionStore>,
     cwd: PathBuf,
     /// The turn-end component (auto-compaction / `compact_now`), shared so it
-    /// stays `Send + Sync`; the code preset's default compaction unless
-    /// [`AgentSessionOptions::with_turn_end`] swapped it out.
+    /// stays `Send + Sync`: the code preset's compaction by default for a code
+    /// session, or the bot preset's component (none when unset) for a bot
+    /// session; [`AgentSessionOptions::with_turn_end`] swaps it out either way.
     turn_end: Arc<preset::TurnEndComponent>,
     /// The host's after-iteration hook, fixed at creation and shared across
     /// threads (`prompt_async` moves an `Arc<Self>` to the kernel thread).
@@ -705,6 +1014,10 @@ pub struct AgentSession {
     /// Runtime guardrails for every turn, fixed at creation and never persisted.
     /// Substituted for the old hardcoded `RunConfig::default()` at turn assembly.
     run_config: RunConfig,
+    /// Class of runs this session drives (ADR-0039 D1).
+    turn_kind: TurnKind,
+    /// Host data forwarded on every lifecycle event (ADR-0039 D1).
+    extensions: EventExtensions,
 }
 
 /// Create an [`AgentSession`], assembling the services exactly like the CLI
@@ -740,6 +1053,16 @@ pub fn create_agent_session(options: AgentSessionOptions) -> Result<AgentSession
     let cwd = options
         .cwd
         .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+    // A bot preset without an explicit workspace pins the session cwd so
+    // governance microcompact and the tool-result pipeline persist under a
+    // real root instead of claiming paths that were never written.
+    let bot_preset = options.bot_preset.map(|preset| {
+        if preset.workspace().is_none() {
+            preset.with_workspace(cwd.clone())
+        } else {
+            preset
+        }
+    });
     // A resume loads from the session store, so `persist: false` (no store)
     // is rejected up front — validated before the store is built.
     if let Some(id) = &options.session_id
@@ -751,7 +1074,7 @@ pub fn create_agent_session(options: AgentSessionOptions) -> Result<AgentSession
     }
     // Four-layer config resolution with the explicit options on top
     // (overrides > env > config.toml > defaults).
-    let app = config::load_app_config(Overrides {
+    let app = app_config::load_app_config(Overrides {
         base_url: options.base_url,
         model: options.model,
         cache: options.cache,
@@ -781,9 +1104,8 @@ pub fn create_agent_session(options: AgentSessionOptions) -> Result<AgentSession
     // exactly like the CLI startup path.
     let home = match options.home {
         Some(home) => home,
-        None => {
-            config::slimcode_home().ok_or_else(|| "cannot determine home directory".to_string())?
-        }
+        None => app_config::slimcode_home()
+            .ok_or_else(|| "cannot determine home directory".to_string())?,
     };
     let user_home = std::env::var_os("HOME").map(PathBuf::from);
     let project_home = resolve_project_home(&cwd, user_home.as_deref());
@@ -867,6 +1189,17 @@ pub fn create_agent_session(options: AgentSessionOptions) -> Result<AgentSession
         let listeners = Arc::clone(&listeners);
         move || bus::run(bus_rx, listeners)
     });
+    // A bot session runs its preset's turn-end component or none at all — it
+    // never falls back to the code preset's checkpoint compaction.
+    let turn_end = match options.turn_end {
+        Some(turn_end) => turn_end,
+        None => match &bot_preset {
+            Some(bot) => bot
+                .turn_end()
+                .unwrap_or_else(|| Arc::new(preset::noop_turn_end)),
+            None => Arc::new(preset::compaction_turn_end),
+        },
+    };
     Ok(AgentSession {
         id: session.id.clone(),
         inner: Arc::new(Mutex::new(Inner {
@@ -881,6 +1214,7 @@ pub fn create_agent_session(options: AgentSessionOptions) -> Result<AgentSession
         listeners,
         bus_tx,
         next_listener_id: AtomicUsize::new(0),
+        run_seq: AtomicUsize::new(0),
         config: app.provider,
         loop_config,
         environment,
@@ -888,16 +1222,39 @@ pub fn create_agent_session(options: AgentSessionOptions) -> Result<AgentSession
         skills,
         system_prompt: options.system_prompt,
         system_prompt_exact: options.system_prompt_exact,
+        bot_preset,
         store,
         cwd,
-        turn_end: options
-            .turn_end
-            .unwrap_or_else(|| Arc::new(preset::compaction_turn_end)),
+        turn_end,
         after_iteration: options.after_iteration,
         provider_policy: options.provider_policy,
         after_turn: options.after_turn,
         run_config: options.run_config,
+        turn_kind: options.turn_kind,
+        extensions: options.extensions,
     })
+}
+
+/// Internal bridge used by the SDK's lifecycle phase hooks. It carries the
+/// turn's metadata and the bus publisher, so a hook can emit without holding
+/// an `AgentSession` reference (phase hooks are `'static`).
+#[derive(Clone)]
+struct LifecycleEmitter {
+    bus_tx: SyncSender<bus::BusMsg>,
+    meta: Arc<EventMeta>,
+    /// Tool names recorded at `pre_tool` so `after_tool` can pair a result
+    /// message (which carries only the call id) with its name.
+    tool_names: Arc<Mutex<BTreeMap<String, String>>>,
+}
+
+impl LifecycleEmitter {
+    fn emit(&self, event: SdkEvent) {
+        let _ = self.bus_tx.send(bus::BusMsg::Event(event));
+    }
+
+    fn meta(&self) -> EventMeta {
+        (*self.meta).clone()
+    }
 }
 
 /// What one turn produced, so `prompt` can put the taken state back even when
@@ -1017,7 +1374,35 @@ impl AgentSession {
         let cancel = self.cancel.clone();
         drop(inner);
 
-        let outcome = self.run_turn(provider, tools, session, cancel, parts, system_override);
+        // One run identity per turn, shared by every lifecycle event. A host
+        // may read it from the first `TaskStarted` and correlate the rest.
+        let seq = self.run_seq.fetch_add(1, Ordering::SeqCst) + 1;
+        let emitter = LifecycleEmitter {
+            bus_tx: self.bus_tx.clone(),
+            meta: Arc::new(EventMeta {
+                run_id: format!("{}:{seq}", self.id),
+                turn_kind: self.turn_kind,
+                extensions: self.extensions.clone(),
+            }),
+            tool_names: Arc::new(Mutex::new(BTreeMap::new())),
+        };
+        emitter.emit(SdkEvent::TaskStarted {
+            meta: emitter.meta(),
+        });
+        let outcome = self.run_turn(
+            provider,
+            tools,
+            session,
+            cancel,
+            parts,
+            system_override,
+            &emitter,
+        );
+        // Guaranteed cleanup for a preset-installed TurnContext: the kernel's
+        // extension guard already drops at run end (including provider
+        // errors); this clears even if a host installed one around a custom
+        // run path.
+        slimcode_app::turn_context::clear_turn_context();
         // The turn is over on every outcome — `Completed`, `Cancelled` or a
         // provider error — so whatever steering never reached a provider request
         // is stale with respect to it (ADR-0033 D7). Push it, in order, into the
@@ -1042,12 +1427,33 @@ impl AgentSession {
         // `Compacted` depends on it). Order and the failure contract are
         // unchanged: `TurnFinished` only after a `Completed` / `Cancelled`
         // turn, and a turn-end `Compacted` right after it.
-        if let Ok(stop_reason) = &outcome.result {
-            self.emit(SdkEvent::TurnFinished {
-                stop_reason: stop_reason.clone(),
-            });
-            if let Some((before, after)) = outcome.compacted {
-                self.emit(SdkEvent::Compacted { before, after });
+        match &outcome.result {
+            Ok(stop_reason) => {
+                emitter.emit(SdkEvent::TaskCompleted {
+                    meta: emitter.meta(),
+                    stop_reason: stop_reason.clone(),
+                });
+                self.emit(SdkEvent::TurnFinished {
+                    stop_reason: stop_reason.clone(),
+                });
+                if let Some((before, after)) = outcome.compacted {
+                    self.emit(SdkEvent::Compacted { before, after });
+                }
+            }
+            Err(error) => {
+                // Provider failures are routed on the SDK runtime path, not
+                // only by hosts calling the pure router themselves. A bot
+                // preset carries the host's effects; the code preset carries
+                // none and stays fail-in-place.
+                if let Some(bot) = &self.bot_preset
+                    && let Some(router) = bot.failure_router()
+                {
+                    router.apply(&provider_error::classify_run_error(error));
+                }
+                emitter.emit(SdkEvent::TaskFailed {
+                    meta: emitter.meta(),
+                    error: error.clone(),
+                });
             }
         }
         // Turn-end barrier: deliver this turn's whole stream (every event above
@@ -1066,6 +1472,7 @@ impl AgentSession {
     /// `TurnFinished` / `Compacted` events itself: they are the caller's, sent
     /// after this turn's state is put back so listeners read the restored
     /// session (see [`Self::prompt`]).
+    #[allow(clippy::too_many_arguments)] // the lifecycle emitter joins the turn's existing inputs
     fn run_turn(
         &self,
         mut provider: Box<dyn Provider + Send>,
@@ -1074,18 +1481,33 @@ impl AgentSession {
         cancel: CancelToken,
         parts: Vec<Part>,
         system_override: Option<&str>,
+        emitter: &LifecycleEmitter,
     ) -> TurnOutcome {
         // The part-based builder stages the user message verbatim; title
         // inference and compaction sizing still see only its text, since
         // Image parts contribute no text (ADR-0035 Consequences).
         let title_was_none = session.title.is_none();
+        // A bot preset with configured context assembly replaces the code
+        // preset's environment / context-file / skills prompt with its own
+        // bootstrap / memory / runtime-context prompt for every turn (the
+        // provider is called once per turn so runtime lines stay fresh).
+        let bot_system = if system_override.is_none() {
+            self.bot_preset
+                .as_ref()
+                .and_then(BotPreset::build_system_prompt)
+        } else {
+            None
+        };
         let mut builder = ContextBuilder::new();
-        if let Some(system) = system_override.or(self.system_prompt.as_deref()) {
+        if let Some(system) = system_override
+            .or(bot_system.as_deref())
+            .or(self.system_prompt.as_deref())
+        {
             builder = builder.with_system(system.to_string());
         }
         // Exact mode sends the base prompt alone; the default path keeps the
         // CLI's Environment / project context / Skills assembly byte-for-byte.
-        if !self.system_prompt_exact {
+        if !self.system_prompt_exact && bot_system.is_none() {
             builder = builder
                 .with_environment(self.environment.clone())
                 .with_context_files(&self.context_files)
@@ -1168,8 +1590,13 @@ impl AgentSession {
             // steer typed during the final answer, and run the merged bundle as
             // a `Preset::Custom` — the bundle is no longer exactly the code
             // preset (ADR-0033 D6), and no privileged internals are involved.
-            let mut phases =
-                preset::code_phase_hooks(&self.skills, &self.cwd, history_for_skill_dedup);
+            let mut phases = match &self.bot_preset {
+                // A bot session mounts the shipped bot bundle instead of the
+                // code hooks; the lifecycle / steering / policy adapters below
+                // are layered on top of either bundle unchanged.
+                Some(bot) => bot.phase_hooks(),
+                None => preset::code_phase_hooks(&self.skills, &self.cwd, history_for_skill_dedup),
+            };
             phases
                 .pre_chat
                 .push(drain_user_messages_pre_chat(self.steering.clone()));
@@ -1183,6 +1610,81 @@ impl AgentSession {
                     .pre_chat
                     .push(provider_policy_adapter(Arc::clone(policy)));
             }
+            // Pre-iteration is the provider-request boundary itself. Appended
+            // after steering / policy so an aborted request earns no event.
+            let pre_iteration = emitter.clone();
+            phases.pre_chat.push(PreChat(Box::new(move |_spec, state| {
+                pre_iteration.emit(SdkEvent::PreIteration {
+                    meta: pre_iteration.meta(),
+                    iteration: state.iterations + 1,
+                });
+                Ok(HookAction::Continue)
+            })));
+            // Post-iteration rides the same phase the host's after-iteration
+            // hook uses, but runs before it: a host stopping the loop does not
+            // erase the fact that the tool batch landed.
+            let post_iteration = emitter.clone();
+            phases
+                .post_iteration
+                .push(PostIteration(Box::new(move |_spec, state| {
+                    post_iteration.emit(SdkEvent::PostIteration {
+                        meta: post_iteration.meta(),
+                        iteration: state.iterations,
+                    });
+                    Ok(HookAction::Continue)
+                })));
+            // Pre-tool runs *before* the code preset's skill interception: the
+            // kernel keeps the last hook's decision, so returning `Execute`
+            // here must not override a later `Skip`. The event still describes
+            // the call as emitted by the model.
+            let pre_tool = emitter.clone();
+            phases.pre_tool.insert(
+                0,
+                PreTool(Box::new(move |_spec, state, index| {
+                    if let Some(call) = state
+                        .messages
+                        .last()
+                        .and_then(|message| message.tool_calls().get(index))
+                        .cloned()
+                    {
+                        pre_tool
+                            .tool_names
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .insert(call.id.clone(), call.name.clone());
+                        pre_tool.emit(SdkEvent::ToolCall {
+                            meta: pre_tool.meta(),
+                            tool_call_id: call.id,
+                            name: call.name,
+                            arguments: call.arguments,
+                        });
+                    }
+                    Ok(ToolHookAction::Execute)
+                })),
+            );
+            // After-tool is the result's entry into history. The result message
+            // carries only the call id, so the name comes from the pre-tool
+            // map above.
+            let after_tool = emitter.clone();
+            phases
+                .after_tool
+                .push(AfterTool(Box::new(move |_spec, _state, message, ok| {
+                    let tool_call_id = message.tool_call_id().unwrap_or("").to_string();
+                    let name = after_tool
+                        .tool_names
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove(&tool_call_id)
+                        .unwrap_or_default();
+                    after_tool.emit(SdkEvent::ToolResult {
+                        meta: after_tool.meta(),
+                        tool_call_id,
+                        name,
+                        ok,
+                        result: message.text_content(),
+                    });
+                    Ok(())
+                })));
             phases
                 .before_stop
                 .push(drain_user_messages_before_stop(self.steering.clone()));
@@ -1208,6 +1710,24 @@ impl AgentSession {
             if let Some(hook) = &self.after_turn {
                 phases.after_turn.push(after_turn_adapter(Arc::clone(hook)));
             }
+            // Drain any approval ids the opt-in approval module redeemed this
+            // turn (recorded in `RunState::extensions` by its `pre_tool` hook)
+            // and surface them as `ApprovalRedeemed`. This adapter is mounted
+            // unconditionally but is inert for a code session and for a bot
+            // session without approval — the extension is simply absent, so
+            // no event is emitted and the equivalence baseline is untouched.
+            let redeemed_emitter = emitter.clone();
+            phases
+                .after_turn
+                .push(AfterTurn(Box::new(move |_spec, state, _stop| {
+                    for approval_id in take_redeemed(state) {
+                        redeemed_emitter.emit(SdkEvent::ApprovalRedeemed {
+                            meta: redeemed_emitter.meta(),
+                            approval_id,
+                        });
+                    }
+                    Ok(())
+                })));
             // The loop-only config carries the static thinking / temperature
             // defaults; turn-end compaction still uses `self.config`, so its
             // provider settings stay fixed (ticket 01).
@@ -1228,6 +1748,13 @@ impl AgentSession {
                     // the session (ADR-0018 D4).
                     if let Some(u) = usage {
                         session.usage = session.usage.saturating_add(u);
+                    }
+                    if msg.role() == &Role::Assistant {
+                        emitter.emit(SdkEvent::AssistantMessage {
+                            meta: emitter.meta(),
+                            message: msg.clone(),
+                            usage: usage.copied(),
+                        });
                     }
                     self.emit(SdkEvent::Message {
                         message: msg.clone(),
@@ -1298,10 +1825,9 @@ impl AgentSession {
 
     /// Run the session's turn-end component over the finished history. This is
     /// the seam ADR-0031 lifts auto-compaction and `compact_now` onto: the
-    /// component (default `slimcode_app::preset::compaction_turn_end`,
-    /// replaceable or disable-able via [`AgentSessionOptions::with_turn_end`])
-    /// does the work, and this method only assembles its
-    /// `slimcode_app::preset::TurnEndCtx` — binding
+    /// component (default [`compaction_turn_end`], replaceable or disable-able
+    /// via [`AgentSessionOptions::with_turn_end`]) does the work, and this
+    /// method only assembles its [`TurnEndCtx`] — binding
     /// `persist` to the session's own best-effort log append.
     ///
     /// `force` is `false` on the auto path (threshold-gated) and `true` for

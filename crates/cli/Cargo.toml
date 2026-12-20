@@ -19,10 +19,6 @@ name = "slimcode"
 path = "src/main.rs"
 
 [dependencies]
-slimcode-ai.workspace = true
-slimcode-core.workspace = true
-slimcode-commands.workspace = true
-slimcode-app.workspace = true
 slimcode-tui.workspace = true
 slimcode-sdk.workspace = true
 crossterm = "0.28"

@@ -671,6 +671,43 @@ pub fn kinds(events: &[serde_json::Value]) -> Vec<&str> {
     events.iter().map(kind).collect()
 }
 
+/// Whether a kind belongs to the pre-ADR-0039 wire vocabulary.
+pub fn is_legacy_kind(kind: &str) -> bool {
+    matches!(
+        kind,
+        "turn"
+            | "reasoning"
+            | "text"
+            | "tool_start"
+            | "tool_result"
+            | "stop"
+            | "usage"
+            | "message"
+            | "turn_finished"
+            | "compacted"
+    )
+}
+
+/// Only the pre-ADR-0039 events, in order. Existing sequence assertions use
+/// this so the added lifecycle kinds cannot disturb the old contract; the new
+/// kinds are asserted separately.
+pub fn legacy_events(events: &[serde_json::Value]) -> Vec<serde_json::Value> {
+    events
+        .iter()
+        .filter(|event| is_legacy_kind(kind(event)))
+        .cloned()
+        .collect()
+}
+
+/// The kinds of only the pre-ADR-0039 events, in order.
+pub fn legacy_kinds(events: &[serde_json::Value]) -> Vec<&str> {
+    events
+        .iter()
+        .map(kind)
+        .filter(|kind| is_legacy_kind(kind))
+        .collect()
+}
+
 // ---------------------------------------------------------------------------
 // Ticket 03: the read-only state accessors.
 // ---------------------------------------------------------------------------

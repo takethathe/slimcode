@@ -23,7 +23,7 @@ use std::thread::JoinHandle;
 
 use serde_json::{Map, Value};
 
-use slimcode_app::{AgentMessage, CancelToken, Delta, Message, Provider, ProviderConfig, Role};
+use slimcode_sdk::{AgentMessage, CancelToken, Delta, Message, Provider, ProviderConfig, Role};
 
 /// The fixed Card kind vocabulary (ADR-0030 D2). A kind is a Card's identity:
 /// generating the same kind again replaces that Card instead of appending.
@@ -941,7 +941,7 @@ mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::Duration;
 
-    use slimcode_app::{FinishReason, TokenUsage};
+    use slimcode_sdk::{FinishReason, TokenUsage, ToolSpec};
 
     fn line(patch: Value) -> String {
         format!("{patch}\n")
@@ -988,7 +988,7 @@ mod tests {
         fn chat(
             &mut self,
             _messages: &[Message],
-            _tools: &[slimcode_app::ToolSpec],
+            _tools: &[ToolSpec],
             _config: &ProviderConfig,
             _cancel: &CancelToken,
             on_delta: &mut dyn FnMut(Delta) -> Result<(), String>,
@@ -1619,7 +1619,7 @@ mod tests {
         fn chat(
             &mut self,
             _messages: &[Message],
-            tools: &[slimcode_app::ToolSpec],
+            tools: &[ToolSpec],
             config: &ProviderConfig,
             _cancel: &CancelToken,
             on_delta: &mut dyn FnMut(Delta) -> Result<(), String>,
@@ -1687,7 +1687,7 @@ mod tests {
         fn chat(
             &mut self,
             _messages: &[Message],
-            _tools: &[slimcode_app::ToolSpec],
+            _tools: &[ToolSpec],
             _config: &ProviderConfig,
             _cancel: &CancelToken,
             _on_delta: &mut dyn FnMut(Delta) -> Result<(), String>,
@@ -1709,7 +1709,7 @@ mod tests {
         fn chat(
             &mut self,
             _messages: &[Message],
-            _tools: &[slimcode_app::ToolSpec],
+            _tools: &[ToolSpec],
             _config: &ProviderConfig,
             cancel: &CancelToken,
             _on_delta: &mut dyn FnMut(Delta) -> Result<(), String>,

@@ -320,10 +320,37 @@ fn chat_events_history_and_usage_match_a_text_prompt() {
 
     let prompt_events = common::drain_until_turn_finished(prompt_handle);
     let chat_events = common::drain_until_turn_finished(chat_handle);
+    // `run_id` is per session, so the old event contract is compared on the
+    // pre-ADR-0039 events; the lifecycle kinds are checked for shape below.
     assert_eq!(
-        chat_events, prompt_events,
+        common::legacy_events(&chat_events),
+        common::legacy_events(&prompt_events),
         "chat emits the prompt event contract"
     );
+    let lifecycle_kinds: Vec<&str> = chat_events
+        .iter()
+        .map(common::kind)
+        .filter(|kind| !common::is_legacy_kind(kind))
+        .collect();
+    assert_eq!(
+        lifecycle_kinds,
+        [
+            "task_started",
+            "pre_iteration",
+            "assistant_message",
+            "task_completed"
+        ],
+        "chat emits the same lifecycle kinds as prompt"
+    );
+    let run_id = chat_events[0]["run_id"].as_str().expect("run_id");
+    assert!(
+        chat_events
+            .iter()
+            .filter(|event| !common::is_legacy_kind(common::kind(event)))
+            .all(|event| event["run_id"] == run_id && event["turn_kind"] == "attended"),
+        "one run identity and kind across the lifecycle stream"
+    );
+    let chat_events = common::legacy_events(&chat_events);
     assert_eq!(
         common::usage_json(chat_handle),
         common::usage_json(prompt_handle),

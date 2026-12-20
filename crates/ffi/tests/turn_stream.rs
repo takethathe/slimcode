@@ -44,7 +44,7 @@ fn a_text_turn_streams_the_pinned_event_order() {
 
     let events = common::drain_ready(handle);
     assert_eq!(
-        common::kinds(&events),
+        common::legacy_kinds(&events),
         [
             "message",
             "turn",
@@ -58,6 +58,7 @@ fn a_text_turn_streams_the_pinned_event_order() {
         ],
         "events: {events:#?}"
     );
+    let events = common::legacy_events(&events);
     // The user prompt is the first history entry, with no usage.
     assert_eq!(events[0]["message"]["kind"], "llm");
     assert_eq!(events[0]["message"]["role"], "user");
@@ -125,7 +126,7 @@ fn a_tool_result_message_carries_no_usage() {
     );
     let events = common::drain_until_turn_finished(handle);
     assert_eq!(
-        common::kinds(&events),
+        common::legacy_kinds(&events),
         [
             "message",
             "turn",
@@ -143,6 +144,7 @@ fn a_tool_result_message_carries_no_usage() {
         ],
         "events: {events:#?}"
     );
+    let events = common::legacy_events(&events);
     // The assistant message that requested the tool (endpoint omitted usage).
     assert_eq!(events[3]["message"]["role"], "assistant");
     assert_eq!(events[3]["usage"], json!(null));
@@ -193,9 +195,20 @@ fn a_provider_error_fails_the_turn_and_the_session_stays_usable() {
     // turn has no `stop` and no `turn_finished` (there is nothing to finish).
     let failed = common::drain_ready(handle);
     assert_eq!(
-        common::kinds(&failed),
+        common::legacy_kinds(&failed),
         ["message", "turn"],
         "failed turn events: {failed:#?}"
+    );
+    assert_eq!(
+        common::kinds(&failed),
+        [
+            "task_started",
+            "message",
+            "pre_iteration",
+            "turn",
+            "task_failed"
+        ],
+        "ADR-0039 lifecycle events: {failed:#?}"
     );
 
     // The session is still usable: the next prompt runs a normal turn.
@@ -207,7 +220,7 @@ fn a_provider_error_fails_the_turn_and_the_session_stays_usable() {
     );
     let events = common::drain_until_turn_finished(handle);
     assert_eq!(
-        common::kinds(&events),
+        common::legacy_kinds(&events),
         [
             "message",
             "turn",
@@ -219,6 +232,7 @@ fn a_provider_error_fails_the_turn_and_the_session_stays_usable() {
         ],
         "second turn events: {events:#?}"
     );
+    let events = common::legacy_events(&events);
     assert_eq!(events[6]["stop_reason"], "completed");
     assert_eq!(mock.request_count(), 2);
 
@@ -340,7 +354,7 @@ fn a_pump_waiting_forever_receives_events_while_the_turn_runs() {
     let events = pump.join().expect("pump thread");
 
     assert_eq!(
-        common::kinds(&events),
+        common::legacy_kinds(&events),
         [
             "message",
             "turn",
@@ -353,6 +367,7 @@ fn a_pump_waiting_forever_receives_events_while_the_turn_runs() {
         ],
         "events: {events:#?}"
     );
+    let events = common::legacy_events(&events);
     // The endpoint reported cache details this time: the derived shape carries
     // the object (and the fields the endpoint sent).
     assert_eq!(

@@ -228,6 +228,29 @@
  *   {"kind":"turn_finished","stop_reason":"completed"|"cancelled"|"max_iterations"|"timeout"}
  *   {"kind":"compacted","before":0,"after":0}
  *
+ * ADR-0039 adds these semantic lifecycle kinds without changing any kind
+ * above. Every one carries `run_id`, `turn_kind` ("attended" / "unattended")
+ * and a host-owned `extensions` object of string values. Hosts that do not
+ * know a kind may ignore it; ABI version stays 1.
+ *
+ *   {"kind":"task_started","run_id":"…","turn_kind":"attended","extensions":{…}}
+ *   {"kind":"task_completed","run_id":"…","turn_kind":"attended","extensions":{…},
+ *    "stop_reason":"completed"|"cancelled"|"max_iterations"|"timeout"}
+ *   {"kind":"task_failed","run_id":"…","turn_kind":"attended","extensions":{…},"error":"…"}
+ *   {"kind":"pre_iteration","run_id":"…","turn_kind":"attended","extensions":{…},"iteration":1}
+ *   {"kind":"post_iteration","run_id":"…","turn_kind":"attended","extensions":{…},"iteration":1}
+ *   {"kind":"assistant_message","run_id":"…","turn_kind":"attended","extensions":{…},
+ *    "message":{…},"usage":null|{…}}
+ *   {"kind":"tool_call","run_id":"…","turn_kind":"attended","extensions":{…},
+ *    "tool_call_id":"…","name":"…","arguments":"{…}"}
+ *   {"kind":"tool_result_event","run_id":"…","turn_kind":"attended","extensions":{…},
+ *    "tool_call_id":"…","name":"…","ok":true,"result":"…"}
+ *   {"kind":"approval_redeemed","run_id":"…","turn_kind":"attended","extensions":{…},
+ *    "approval_id":"…"}
+ *
+ * `tool_result_event` is the semantic lifecycle result; the older
+ * `tool_result` kind remains the streamed display item and is unchanged.
+ *
  * `message.message` uses the persisted session-log shape ({"kind":"llm",…} /
  * {"kind":"compact_summary",…}), so a host can share one decoder with the JSONL
  * session files.
@@ -247,7 +270,11 @@
  * `text` items, then the assistant `message` (with its usage) followed by the
  * `usage` item, then `stop`, and finally `turn_finished` — the authoritative
  * end of the turn, always last (a turn-end auto-compaction's `compacted` may
- * follow it). A `max_iterations` / `timeout` guardrail stop is a control stop,
+ * follow it). With the ADR-0039 lifecycle kinds, `task_started` comes first,
+ * `pre_iteration` precedes each provider call, `post_iteration` follows each
+ * tool batch, and `task_completed` (or `task_failed` on a provider error)
+ * precedes `turn_finished`; the old kinds keep exactly this relative order.
+ * A `max_iterations` / `timeout` guardrail stop is a control stop,
  * not an error: the turn call returns 0 and the exact reason is on these
  * events. A turn that failed before reaching the provider has no `stop`
  * and no `turn_finished`; the prompt return code plus slimcode_last_error()

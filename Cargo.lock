@@ -1400,10 +1400,6 @@ dependencies = [
  "crossterm",
  "ratatui",
  "serde_json",
- "slimcode-ai",
- "slimcode-app",
- "slimcode-commands",
- "slimcode-core",
  "slimcode-sdk",
  "slimcode-tui",
 ]

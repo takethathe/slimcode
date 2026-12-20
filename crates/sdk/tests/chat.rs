@@ -18,7 +18,7 @@ use slimcode_sdk::{
 /// Render events to comparable strings without requiring `PartialEq` on
 /// `SdkEvent`.
 fn shapes(events: &[slimcode_sdk::SdkEvent]) -> Vec<String> {
-    events.iter().map(|event| format!("{event:?}")).collect()
+    event_shapes(events)
 }
 
 fn user_parts(messages: &[Message]) -> Vec<Vec<Part>> {

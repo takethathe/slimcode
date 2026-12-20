@@ -82,30 +82,9 @@ fn assert_event_streams_equal(memory: Vec<SdkEvent>, persistent: Vec<SdkEvent>) 
         persistent.len()
     );
     for (m, p) in memory.iter().zip(persistent.iter()) {
-        match (m, p) {
-            (SdkEvent::Display(a), SdkEvent::Display(b)) => {
-                assert_eq!(a, b, "display payload differs")
-            }
-            (
-                SdkEvent::Message {
-                    message: am,
-                    usage: au,
-                },
-                SdkEvent::Message {
-                    message: bm,
-                    usage: bu,
-                },
-            ) => {
-                assert_eq!(am, bm, "message differs");
-                assert_eq!(au, bu, "message usage differs");
-            }
-            (
-                SdkEvent::TurnFinished { stop_reason: a },
-                SdkEvent::TurnFinished { stop_reason: b },
-            ) => assert_eq!(a, b, "stop reason differs"),
-            (SdkEvent::Compacted { .. }, SdkEvent::Compacted { .. }) => {}
-            (a, b) => panic!("event kinds differ: {a:?} vs {b:?}"),
-        }
+        // `run_id` is per session; mask it so the comparison is about the
+        // observable event kinds, order and payloads only.
+        assert_eq!(event_shape(m), event_shape(p), "event differs");
     }
 }
 

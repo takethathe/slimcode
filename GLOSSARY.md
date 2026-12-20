@@ -610,15 +610,21 @@ be a silent lie. The CLI's `/session` picker loads through it (ADR-0022 D3).
 _Avoid_: load session, open session, resume flag
 
 **SdkEvent**:
-The SDK's event payload a subscriber receives from `AgentSession::subscribe`: `Display(DisplayItem)`
-(streamed display units, reusing the app-layer enum), `Message { message, usage }` (one event per
-message as it enters history — the user prompt and tool results carry `usage: None`, assistant
-replies carry the request's usage), `TurnFinished { stop_reason }` (the authoritative end of one `prompt`, roughly
-pi's `agent_settled`), and `Compacted { before, after }` (an auto-compaction just replaced an old
-history span). Published through the bounded event bus and delivered in subscription order. The
-turn-end pair (`TurnFinished`, then an optional `Compacted`) is delivered after the turn's taken
-provider / tools / session state is put back, so a listener reading the session there
-(`messages()` / `usage()`) sees the finished turn, never the pre-turn snapshot.
+The SDK's event payload a subscriber receives from `AgentSession::subscribe`. The original four
+variants remain byte-for-byte in meaning and order: `Display(DisplayItem)` (streamed display units,
+reusing the app-layer enum), `Message { message, usage }` (one event per message as it enters history
+— the user prompt and tool results carry `usage: None`, assistant replies carry the request's
+usage), `TurnFinished { stop_reason }` (the authoritative end of one `prompt`, roughly pi's
+`agent_settled`), and `Compacted { before, after }` (an auto-compaction just replaced an old history
+span). ADR-0039 adds nine semantic lifecycle variants: `TaskStarted`, `TaskCompleted`, `TaskFailed`,
+`PreIteration`, `PostIteration`, `AssistantMessage`, `ToolCall`, `ToolResult`, `ApprovalRedeemed`.
+Every new variant carries the same `EventMeta`: a stable `run_id`, a `turn_kind` (`Attended` /
+`Unattended`) and the host-owned `extensions` map (owner identity, attachments); the SDK option and
+both wire payloads call that map `extensions`, while the type is named `EventExtensions`. Published
+through the bounded event bus and delivered in subscription order. The turn-end pair
+(`TurnFinished`, then an optional `Compacted`) is delivered after the turn's taken provider / tools /
+session state is put back, so a listener reading the session there (`messages()` / `usage()`) sees the
+finished turn, never the pre-turn snapshot.
 _Avoid_: event, session event
 
 **事件订阅 (event subscription)**:
@@ -723,3 +729,67 @@ specs agree once the stream ends. Granularity is one **element**, not one token:
 structure grows op by op, and a single op carrying the whole tree would stall the visible
 progression.
 _Avoid_: patch (bare), delta (the provider's text fragments), op command, JSONL line
+
+**Bot session store**:
+The bot-side session persistence model the SDK hosts alongside the project-scoped **Session store**:
+append-only JSONL plus session meta (consolidation cursor, last summary, token ratio) and
+`{channel}:{chat_id}` session ids, disk-compatible with slimbot's existing files; the host or
+preset selects which store a session uses. The in-memory serial queue and cross-session scheduling
+are not part of it and stay in the host (ADR-0038 D4).
+_Avoid_: bot database, chat history store
+
+**Ephemeral session**:
+A session whose messages live only in memory and are discarded when its run ends, never persisted
+nor consolidated; used by subagent and background runs.
+_Avoid_: temporary session, in-memory session
+
+**Consolidation**:
+The bot-side turn-end summary model: older messages are summarized into a history store, the old
+messages are physically evicted, and a cursor is recorded in session meta. `ConsolidationTurnEnd`
+mounts it as a `TurnEndComponent` through `AgentSessionOptions::with_turn_end`; a host pin rule
+supplies a kept prefix and a summary-end clamp so a live approval round survives eviction. Distinct
+from **Compaction**, which replaces a history span with a **CompactSummary** checkpoint; the code
+preset and the bot preset use their own turn-end component and never share state (ADR-0038 D5).
+_Avoid_: compaction, summarization (bare)
+
+**Governance**:
+The bot-side loop maintenance run before provider requests: drop orphan tool results, backfill
+missing tool results, microcompact, snip, and apply the tool-result budget; every limit derives from
+the single window anchor.
+_Avoid_: cleanup, history repair (bare)
+
+**Memory service**:
+Category-scoped long-term memory with a pluggable backend, keyword search index, write snapshots
+and a history cursor; its documents and templates are host-supplied.
+_Avoid_: memory store, memory db
+
+**Approval module**:
+The SDK's opt-in risk gate: risk levels and control levels, an approval store of pending entries,
+the gate decision, Ask turn-end redemption, pending-round history merging and prompt injection, pin
+protection against consolidation, and unattended deny. An Ask ends its turn immediately with a
+staged owner-facing explanation and pending list; the same approval marker keeps that round
+pin-protected. The host supplies the tool-name → risk-level table; the SDK's Tool trait carries no
+risk metadata (ADR-0038 D6).
+_Avoid_: permission system, sandbox, veto hook
+
+**Subagent runtime**:
+The SDK's opt-in nested-agent facility: agent definitions loaded from `agents/*.md`, their
+registry, a concurrency gate, **Ephemeral session**s, synchronous nested runs, the `subagent` tool,
+and result delivery through a host callback seam (ADR-0038 D7).
+_Avoid_: child agent, worker pool
+
+**ToolCatalog**:
+The registry mapping tool names to factories, separating which tools exist from which tools a run
+mounts, with per-run overrides; subagent definitions select from it.
+_Avoid_: tool registry, tool manager
+
+**Session catalog**:
+The SDK's frontend-facing session management surface — list, resume, delete, snapshot, title — over
+a session store, so frontends never read session files directly (ADR-0039 D4).
+_Avoid_: session manager (a host's queue-bearing type), session list
+
+**Host shim**:
+An async host's thin adapter that wraps its asynchronous provider and tools as synchronous
+**Operand**s (via `block_on` on the dedicated non-tokio kernel thread) and consumes the event
+stream; it lives in the host, keeping the SDK free of any async runtime (ADR-0038 D2).
+_Avoid_: bridge (bare), async adapter crate

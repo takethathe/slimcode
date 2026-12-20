@@ -1,7 +1,21 @@
 //! Test-only helpers shared by the CLI's test modules.
 
 use std::io::Write;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+
+static TEMP_COUNTER: AtomicUsize = AtomicUsize::new(0);
+
+/// A unique per-test temp directory (`<prefix>-<pid>-<n>` under the system
+/// temp dir). Tests run in parallel, so each must own its directory; the
+/// directory is removed if it already exists.
+pub fn unique_temp_dir(prefix: &str) -> PathBuf {
+    let n = TEMP_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let dir = std::env::temp_dir().join(format!("{prefix}-{}-{n}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    dir
+}
 
 /// A `Write` into a shared buffer, so a test can read back what `run` or a
 /// renderer wrote after the boxed writer was moved in. A poisoned lock is

@@ -1,6 +1,31 @@
 ### tool_turn
 Observable {
     events: [
+        "task_started(run=<SESSION_ID>:1,kind=Attended,ext={})",
+        "message(user::weather please;usage=-)",
+        "pre_iteration(run=<SESSION_ID>:1,kind=Attended,ext={},iteration=1)",
+        "disp:turn(1)",
+        "disp:text(checking )",
+        "tool_call(run=<SESSION_ID>:1,kind=Attended,ext={},id=call_1,name=probe,args={})",
+        "assistant_message(run=<SESSION_ID>:1,kind=Attended,ext={},message=assistant::checking ;usage=15)",
+        "message(assistant::checking ;usage=15)",
+        "disp:usage(15)",
+        "tool_result(run=<SESSION_ID>:1,kind=Attended,ext={},id=call_1,name=probe,ok=true,result=probed)",
+        "disp:toolstart(call_1,probe,{})",
+        "disp:toolresult(call_1,probe,ok=true,probed)",
+        "message(tool::probed;usage=-)",
+        "post_iteration(run=<SESSION_ID>:1,kind=Attended,ext={},iteration=1)",
+        "pre_iteration(run=<SESSION_ID>:1,kind=Attended,ext={},iteration=2)",
+        "disp:turn(2)",
+        "disp:text(done)",
+        "assistant_message(run=<SESSION_ID>:1,kind=Attended,ext={},message=assistant::done;usage=15)",
+        "message(assistant::done;usage=15)",
+        "disp:usage(15)",
+        "disp:stop(Completed)",
+        "task_completed(run=<SESSION_ID>:1,kind=Attended,ext={},reason=Completed)",
+        "turn_finished(Completed)",
+    ],
+    legacy_events: [
         "message(user::weather please;usage=-)",
         "disp:turn(1)",
         "disp:text(checking )",
@@ -43,6 +68,24 @@ Observable {
 ### error
 Observable {
     events: [
+        "task_started(run=<SESSION_ID>:1,kind=Attended,ext={})",
+        "message(user::hello;usage=-)",
+        "pre_iteration(run=<SESSION_ID>:1,kind=Attended,ext={},iteration=1)",
+        "disp:turn(1)",
+        "disp:text(first)",
+        "assistant_message(run=<SESSION_ID>:1,kind=Attended,ext={},message=assistant::first;usage=0)",
+        "message(assistant::first;usage=0)",
+        "disp:usage(0)",
+        "disp:stop(Completed)",
+        "task_completed(run=<SESSION_ID>:1,kind=Attended,ext={},reason=Completed)",
+        "turn_finished(Completed)",
+        "task_started(run=<SESSION_ID>:2,kind=Attended,ext={})",
+        "message(user::boom;usage=-)",
+        "pre_iteration(run=<SESSION_ID>:2,kind=Attended,ext={},iteration=1)",
+        "disp:turn(1)",
+        "task_failed(run=<SESSION_ID>:2,kind=Attended,ext={},error=provider exploded)",
+    ],
+    legacy_events: [
         "message(user::hello;usage=-)",
         "disp:turn(1)",
         "disp:text(first)",
@@ -82,6 +125,27 @@ Observable {
 ### cancel
 Observable {
     events: [
+        "task_started(run=<SESSION_ID>:1,kind=Attended,ext={})",
+        "message(user::go;usage=-)",
+        "pre_iteration(run=<SESSION_ID>:1,kind=Attended,ext={},iteration=1)",
+        "disp:turn(1)",
+        "tool_call(run=<SESSION_ID>:1,kind=Attended,ext={},id=call_1,name=probe,args={})",
+        "assistant_message(run=<SESSION_ID>:1,kind=Attended,ext={},message=assistant::;usage=0)",
+        "message(assistant::;usage=0)",
+        "disp:usage(0)",
+        "tool_result(run=<SESSION_ID>:1,kind=Attended,ext={},id=call_1,name=probe,ok=true,result=probed)",
+        "disp:toolstart(call_1,probe,{})",
+        "disp:toolresult(call_1,probe,ok=true,probed)",
+        "message(tool::probed;usage=-)",
+        "post_iteration(run=<SESSION_ID>:1,kind=Attended,ext={},iteration=1)",
+        "pre_iteration(run=<SESSION_ID>:1,kind=Attended,ext={},iteration=2)",
+        "disp:turn(2)",
+        "disp:text(final)",
+        "disp:stop(Cancelled)",
+        "task_completed(run=<SESSION_ID>:1,kind=Attended,ext={},reason=Cancelled)",
+        "turn_finished(Cancelled)",
+    ],
+    legacy_events: [
         "message(user::go;usage=-)",
         "disp:turn(1)",
         "message(assistant::;usage=0)",
@@ -121,6 +185,20 @@ Observable {
 ### compaction
 Observable {
     events: [
+        "task_started(run=<SESSION_ID>:1,kind=Attended,ext={})",
+        "message(user::<x x 800000>;usage=-)",
+        "pre_iteration(run=<SESSION_ID>:1,kind=Attended,ext={},iteration=1)",
+        "disp:turn(1)",
+        "disp:text(SUMMARY BODY)",
+        "assistant_message(run=<SESSION_ID>:1,kind=Attended,ext={},message=assistant::SUMMARY BODY;usage=7)",
+        "message(assistant::SUMMARY BODY;usage=7)",
+        "disp:usage(7)",
+        "disp:stop(Completed)",
+        "task_completed(run=<SESSION_ID>:1,kind=Attended,ext={},reason=Completed)",
+        "turn_finished(Completed)",
+        "compacted(200003,6)",
+    ],
+    legacy_events: [
         "message(user::<x x 800000>;usage=-)",
         "disp:turn(1)",
         "disp:text(SUMMARY BODY)",
@@ -154,6 +232,13 @@ Observable {
 ### compaction_failure
 Observable {
     events: [
+        "task_started(run=<SESSION_ID>:1,kind=Attended,ext={})",
+        "message(user::<y x 800000>;usage=-)",
+        "pre_iteration(run=<SESSION_ID>:1,kind=Attended,ext={},iteration=1)",
+        "disp:turn(1)",
+        "task_failed(run=<SESSION_ID>:1,kind=Attended,ext={},error=summary exploded)",
+    ],
+    legacy_events: [
         "message(user::<y x 800000>;usage=-)",
         "disp:turn(1)",
     ],
@@ -174,6 +259,30 @@ Observable {
 ### skill_intercept
 Observable {
     events: [
+        "task_started(run=<SESSION_ID>:1,kind=Attended,ext={})",
+        "message(user::use the probe skill;usage=-)",
+        "pre_iteration(run=<SESSION_ID>:1,kind=Attended,ext={},iteration=1)",
+        "disp:turn(1)",
+        "tool_call(run=<SESSION_ID>:1,kind=Attended,ext={},id=call_1,name=read,args={\"path\": \"<HOME>/skills/probe/SKILL.md\"})",
+        "assistant_message(run=<SESSION_ID>:1,kind=Attended,ext={},message=assistant::;usage=0)",
+        "message(assistant::;usage=0)",
+        "disp:usage(0)",
+        "tool_result(run=<SESSION_ID>:1,kind=Attended,ext={},id=call_1,name=read,ok=true,result=<skill name=\"probe\" location=\"<HOME>/skills/probe/SKILL.md\">\nReferences are relative to <HOME>/skills/probe.\n\nPROBE BODY\n</skill>)",
+        "disp:toolstart(call_1,read,{\"path\": \"<HOME>/skills/probe/SKILL.md\"})",
+        "disp:toolresult(call_1,read,ok=true,<skill name=\"probe\" location=\"<HOME>/skills/probe/SKILL.md\">\nReferences are relative to <HOME>/skills/probe.\n\nPROBE BODY\n</skill>)",
+        "message(tool::<skill name=\"probe\" location=\"<HOME>/skills/probe/SKILL.md\">\nReferences are relative to <HOME>/skills/probe.\n\nPROBE BODY\n</skill>;usage=-)",
+        "post_iteration(run=<SESSION_ID>:1,kind=Attended,ext={},iteration=1)",
+        "pre_iteration(run=<SESSION_ID>:1,kind=Attended,ext={},iteration=2)",
+        "disp:turn(2)",
+        "disp:text(loaded)",
+        "assistant_message(run=<SESSION_ID>:1,kind=Attended,ext={},message=assistant::loaded;usage=0)",
+        "message(assistant::loaded;usage=0)",
+        "disp:usage(0)",
+        "disp:stop(Completed)",
+        "task_completed(run=<SESSION_ID>:1,kind=Attended,ext={},reason=Completed)",
+        "turn_finished(Completed)",
+    ],
+    legacy_events: [
         "message(user::use the probe skill;usage=-)",
         "disp:turn(1)",
         "message(assistant::;usage=0)",

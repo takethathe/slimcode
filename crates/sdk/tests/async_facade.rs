@@ -31,7 +31,7 @@ use slimcode_sdk::{SdkEvent, StopReason};
 /// Render an event sequence to comparable debug strings, so order and content
 /// can be asserted without the public `SdkEvent` carrying `PartialEq`.
 fn shape(events: &[SdkEvent]) -> Vec<String> {
-    events.iter().map(|event| format!("{event:?}")).collect()
+    event_shapes(events)
 }
 
 /// A one-turn script: a tool call, then a plain text answer that ends the turn.

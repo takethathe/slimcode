@@ -279,6 +279,7 @@ pub fn new_session_id() -> String {
 
 /// A project-scoped, directory-backed session store
 /// (`<base>/<project-key>/<id>.jsonl`).
+#[derive(Clone)]
 pub struct SessionStore {
     base: PathBuf,
     project: String,

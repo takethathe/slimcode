@@ -96,22 +96,40 @@ fn tui_depends_on_no_other_crate() {
     assert_deps("tui", &[]);
 }
 
-/// `cli_depends_on_every_crate`: the CLI takes every other crate (it is the
-/// only binary), including the SDK it now consumes for the one-shot turn
-/// orchestration (the cli-thin-shell spec: cli → {ai, core, app, commands,
-/// tui, sdk}).
+/// `cli_depends_on_sdk_and_tui_only`: the CLI is a thin shell over the SDK,
+/// with the zero-dependency TUI widget crate as its only other engine-facing
+/// dependency (ADR-0039 D3 / ticket 04). Every internal crate edge is gone.
 #[test]
-fn cli_depends_on_every_crate() {
-    assert_deps(
-        "cli",
-        &[
-            "slimcode-ai",
-            "slimcode-core",
-            "slimcode-app",
-            "slimcode-commands",
-            "slimcode-tui",
-            "slimcode-sdk",
-        ],
+fn cli_depends_on_sdk_and_tui_only() {
+    assert_deps("cli", &["slimcode-sdk", "slimcode-tui"]);
+}
+
+/// `cli_source_names_no_internal_crate`: the dependency matrix alone cannot
+/// catch a source file that still spells an internal crate path (a transitive
+/// re-export would let it compile). The CLI adapter and command dispatch use
+/// only SDK types; this scan covers every Rust source under `crates/cli/src`,
+/// comments included.
+#[test]
+fn cli_source_names_no_internal_crate() {
+    const FORBIDDEN: [&str; 4] = [
+        "slimcode_ai",
+        "slimcode_core",
+        "slimcode_app",
+        "slimcode_commands",
+    ];
+    let root = workspace_root().join("crates/cli/src");
+    let mut hits = Vec::new();
+    for path in rust_sources(&root) {
+        let text = fs::read_to_string(&path).expect("read CLI source");
+        for name in FORBIDDEN {
+            if text.contains(name) {
+                hits.push(format!("{}: {name}", path.display()));
+            }
+        }
+    }
+    assert!(
+        hits.is_empty(),
+        "CLI source names an internal crate: {hits:#?}"
     );
 }
 

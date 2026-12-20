@@ -1,5 +1,9 @@
 # Crate layering with the CLI as the sole entry point
 
+> **Revised by ADR-0022 and ADR-0039:** D4's CLI dependency row is superseded — the CLI depends
+> on `slimcode-sdk` plus the `slimcode-tui` widget crate alone, and `app` / `core` / `ai` /
+> `commands` become internal SDK implementation crates.
+
 > **Implementation note (post-arch-realignment)**: D1's `AgentRunner` is implemented as a borrowed,
 > per-run value — `AgentRunner { tools, cfg, cancel, on_event }` with `run(provider, system,
 > messages)` driving the loop; the three free loop functions and `RunResult` are deleted. The
